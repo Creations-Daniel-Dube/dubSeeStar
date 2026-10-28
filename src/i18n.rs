@@ -56,7 +56,7 @@ pub const DURATION: &str = "Durée (s)";
 pub const LIGHT_FRAME: &str = "Pose lumière";
 pub const START_EXPOSURE: &str = "Démarrer la pose";
 pub const STOP_EXPOSURE: &str = "Arrêter la pose";
-pub const REFRESH_PREVIEW: &str = "Rafraîchir l’aperçu";
+pub const REFRESH_PREVIEW: &str = "Nouvelle pose d’aperçu";
 
 pub const PREVIEW_EMPTY: &str = "Aucun aperçu pour le moment. Lancez une pose, ou rafraîchissez si une image est déjà prête côté caméra.";
 pub const PREVIEW_LOADING: &str = "Téléchargement de l’aperçu…";
@@ -87,6 +87,6 @@ pub const FOCUS_MISSING: &str =
 pub const FOCUS_DISCONNECTED: &str = "Connectez le télescope pour commander la mise au point.";
 pub const FOCUS_POS_UNKNOWN: &str = "Le firmware ne fournit pas la position.";
 pub const FOCUS_HINT: &str =
-    "Réglage manuel par pas. L’autofocus n’est pas encore proposé.";
+    "Réglage manuel. Après chaque pas, une pose courte met à jour l’aperçu (Alpaca n’offre pas de viseur temps réel).";
 pub const FOCUS_RELATIVE: &str = "Focuser relatif : chaque pas s’ajoute à la position courante.";
 pub const FOCUS_MAX: &str = "Course max";

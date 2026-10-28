@@ -105,7 +105,17 @@ pub struct FocuserStatus {
     pub absolute: Option<bool>,
     pub max_step: Option<i32>,
     pub max_increment: Option<i32>,
+    pub last_commanded: Option<i32>,
     pub error: Option<String>,
+}
+
+/// Position pour le prochain pas : consigne locale si le firmware reste coincé à 0.
+pub fn effective_focus_position(st: &FocuserStatus) -> Option<i32> {
+    match (st.position, st.last_commanded) {
+        (Some(0), Some(cmd)) if cmd != 0 => Some(cmd),
+        (Some(p), _) => Some(p),
+        (None, cmd) => cmd,
+    }
 }
 
 /// Cible de `Move` pour un focuser absolu : `position + delta`, bornée à `[0, maxstep]`.
@@ -158,7 +168,7 @@ fn default_alpaca_message(code: i32) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_focus_target;
+    use super::{clamp_focus_target, effective_focus_position, FocuserStatus};
 
     #[test]
     fn focus_target_clamps() {
@@ -166,5 +176,21 @@ mod tests {
         assert_eq!(clamp_focus_target(10, -50, Some(1000)), 0);
         assert_eq!(clamp_focus_target(200, 25, None), 225);
         assert_eq!(clamp_focus_target(80, 10, Some(0)), 90);
+    }
+
+    #[test]
+    fn effective_position_keeps_command_if_firmware_stuck_at_zero() {
+        let st = FocuserStatus {
+            position: Some(0),
+            last_commanded: Some(80),
+            ..FocuserStatus::default()
+        };
+        assert_eq!(effective_focus_position(&st), Some(80));
+        let st2 = FocuserStatus {
+            position: Some(120),
+            last_commanded: Some(80),
+            ..FocuserStatus::default()
+        };
+        assert_eq!(effective_focus_position(&st2), Some(120));
     }
 }

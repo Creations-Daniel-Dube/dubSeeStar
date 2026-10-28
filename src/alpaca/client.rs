@@ -7,8 +7,8 @@ use tracing::debug;
 
 use super::preview::{decode_preview, PreviewFrame};
 use super::types::{
-    check, clamp_focus_target, AlpacaError, AlpacaValue, AlpacaVoid, ConfiguredDevice,
-    FocuserStatus, ServerDescription, TelescopeStatus,
+    check, clamp_focus_target, effective_focus_position, AlpacaError, AlpacaValue, AlpacaVoid,
+    ConfiguredDevice, FocuserStatus, ServerDescription, TelescopeStatus,
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -166,6 +166,9 @@ impl AlpacaClient {
             Ok(p) => {
                 st.position = Some(p);
                 st.error = None;
+                if p != 0 {
+                    st.last_commanded = Some(p);
+                }
             }
             Err(err) if err.is_missing_device() => {
                 st.present = false;
@@ -190,13 +193,16 @@ impl AlpacaClient {
             self.focuser_move(index, delta).await?;
             return Ok(status.position.unwrap_or(0).saturating_add(delta));
         }
-        let current = status.position.ok_or_else(|| {
+        let current = effective_focus_position(status).ok_or_else(|| {
             AlpacaError::Other(
                 "Position inconnue : impossible d’envoyer un pas (focuser absolu sans Position)."
                     .into(),
             )
         })?;
         let target = clamp_focus_target(current, delta, status.max_step);
+        if target == current {
+            return Ok(target);
+        }
         self.focuser_move(index, target).await?;
         Ok(target)
     }

@@ -27,7 +27,7 @@ impl Default for Config {
 }
 
 fn default_focus_step() -> i32 {
-    50
+    200
 }
 
 impl Config {

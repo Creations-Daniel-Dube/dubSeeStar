@@ -225,9 +225,7 @@ impl SeeStarApp {
                 }
                 Event::Exposing { active } => {
                     self.exposing = active;
-                    if active {
-                        self.preview_loading = false;
-                    }
+                    self.preview_loading = active;
                     self.refresh_banner();
                 }
                 Event::HttpError(msg) => {
@@ -657,7 +655,7 @@ impl SeeStarApp {
                     self.send(Command::StopExposure);
                 }
             });
-            ui.add_enabled_ui(self.connected && !self.preview_loading, |ui| {
+            ui.add_enabled_ui(self.connected && !self.exposing, |ui| {
                 if ui.button(i18n::REFRESH_PREVIEW).clicked() {
                     self.preview_loading = true;
                     self.send(Command::FetchPreview);
