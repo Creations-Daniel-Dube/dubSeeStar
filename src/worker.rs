@@ -7,7 +7,7 @@ use tracing::{info, warn};
 
 use crate::alpaca::{
     classify_connect_error, discover, AlpacaClient, AlpacaError, ConnectKind, DiscoveredDevice,
-    FocuserStatus, PreviewFrame, TelescopeStatus,
+    CameraStatus, FocuserStatus, PreviewFrame, TelescopeStatus,
 };
 
 #[derive(Debug)]
@@ -23,6 +23,7 @@ pub enum Command {
     FocuserNudge { index: u8, delta: i32 },
     FocuserGoto { index: u8, position: i32 },
     FocuserHalt { index: u8 },
+    SelectOptics { index: u8 },
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +43,8 @@ pub enum Event {
     Info(String),
     Focusers([FocuserStatus; 2]),
     FocuserError(String),
+    Cameras([CameraStatus; 2]),
+    Optics { index: u8 },
 }
 
 pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
@@ -51,6 +54,8 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
     let mut capture: Option<Capture> = None;
     let mut preview_duration = 1.0_f64;
     let mut focusers: [FocuserStatus; 2] = Default::default();
+    let mut cameras: [CameraStatus; 2] = Default::default();
+    let mut camera_index: u8 = 0;
 
     loop {
         tokio::select! {
@@ -99,7 +104,20 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                     if let Ok(st) = c.get_bool("telescope/0/connected").await {
                                         let _ = st;
                                     }
-                                    let mut status = c.poll_status().await;
+                                    cameras = c.connect_cameras().await;
+                                    let _ = evt.send(Event::Cameras(cameras.clone()));
+                                    camera_index = 0;
+                                    let _ = evt.send(Event::Optics { index: 0 });
+                                    let n_cam = cameras.iter().filter(|c| c.present).count();
+                                    let _ = evt.send(Event::Info(format!(
+                                        "{n_cam} caméra(s) Alpaca : téléobjectif=0{}.",
+                                        if cameras[1].present {
+                                            ", grand-angle=1"
+                                        } else {
+                                            ""
+                                        }
+                                    )));
+                                    let mut status = c.poll_status(camera_index).await;
                                     status.telescope_name.clear();
                                     let _ = evt.send(Event::Status(status));
                                     focusers = c.connect_focusers().await;
@@ -131,6 +149,8 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                         }
                         capture = None;
                         focusers = Default::default();
+                        cameras = Default::default();
+                        camera_index = 0;
                         let _ = evt.send(Event::Disconnected);
                     }
                     Command::Goto { ra_hours, dec_deg } => {
@@ -164,7 +184,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             continue;
                         };
                         preview_duration = duration_s.max(0.2);
-                        match begin_capture(c, preview_duration, light, &evt).await {
+                        match begin_capture(c, camera_index, preview_duration, light, &evt).await {
                             Ok(cap) => capture = Some(cap),
                             Err(err) => emit_cmd_fail(&evt, err),
                         }
@@ -172,7 +192,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                     Command::StopExposure => {
                         let Some(c) = client.as_ref() else { continue; };
                         capture = None;
-                        match c.stop_exposure().await {
+                        match c.stop_exposure(camera_index).await {
                             Ok(()) => {
                                 let _ = evt.send(Event::Exposing { active: false });
                                 let _ = evt.send(Event::Info("Pose arrêtée.".into()));
@@ -183,10 +203,12 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                     Command::FetchPreview => {
                         let Some(c) = client.as_ref() else { continue; };
                         let d = preview_duration.clamp(0.4, 2.0);
-                        match begin_capture(c, d, true, &evt).await {
+                        match begin_capture(c, camera_index, d, true, &evt).await {
                             Ok(cap) => {
                                 let _ = evt.send(Event::Info(
-                                    "Nouvelle pose d’aperçu (pas un simple re-téléchargement).".into(),
+                                    format!(
+                                        "Nouvelle pose d’aperçu sur caméra {camera_index}."
+                                    ),
                                 ));
                                 capture = Some(cap);
                             }
@@ -214,11 +236,15 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                 updated.last_commanded = Some(target);
                                 focusers[index as usize] = updated;
                                 let _ = evt.send(Event::Focusers(focusers.clone()));
+                                camera_index = index.min(1);
+                                let _ = evt.send(Event::Optics { index: camera_index });
                                 let d = preview_duration.clamp(0.4, 2.0);
-                                match begin_capture(c, d, true, &evt).await {
+                                match begin_capture(c, camera_index, d, true, &evt).await {
                                     Ok(cap) => {
                                         let _ = evt.send(Event::Info(
-                                            "Pose courte pour mettre à jour l’aperçu après la mise au point.".into(),
+                                            format!(
+                                                "Pose courte sur caméra {camera_index} après la mise au point."
+                                            ),
                                         ));
                                         capture = Some(cap);
                                     }
@@ -244,11 +270,15 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                     focusers[index as usize] = updated;
                                     let _ = evt.send(Event::Focusers(focusers.clone()));
                                 }
+                                camera_index = index.min(1);
+                                let _ = evt.send(Event::Optics { index: camera_index });
                                 let d = preview_duration.clamp(0.4, 2.0);
-                                match begin_capture(c, d, true, &evt).await {
+                                match begin_capture(c, camera_index, d, true, &evt).await {
                                     Ok(cap) => {
                                         let _ = evt.send(Event::Info(
-                                            "Pose courte pour mettre à jour l’aperçu après la mise au point.".into(),
+                                            format!(
+                                                "Pose courte sur caméra {camera_index} après la mise au point."
+                                            ),
                                         ));
                                         capture = Some(cap);
                                     }
@@ -273,11 +303,30 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             Err(err) => emit_focuser_fail(&evt, err),
                         }
                     }
+                    Command::SelectOptics { index } => {
+                        let index = index.min(1);
+                        if !cameras[index as usize].present && index != 0 {
+                            let _ = evt.send(Event::Info(
+                                format!("Caméra {index} indisponible."),
+                            ));
+                            continue;
+                        }
+                        camera_index = index;
+                        let _ = evt.send(Event::Optics { index });
+                        let label = if index == 0 {
+                            "téléobjectif"
+                        } else {
+                            "grand-angle"
+                        };
+                        let _ = evt.send(Event::Info(format!(
+                            "Optique : caméra {index} ({label}) + focuser {index}."
+                        )));
+                    }
                 }
             }
             _ = poll.tick() => {
                 let Some(c) = client.as_ref() else { continue; };
-                let status = c.poll_status().await;
+                let status = c.poll_status(camera_index).await;
                 if status.slewing == Some(false) {
                     let _ = evt.send(Event::Slewing { active: false });
                 }
@@ -287,7 +336,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                     if elapsed >= cap.duration + 0.4 && ready {
                         capture = None;
                         let _ = evt.send(Event::Exposing { active: false });
-                        emit_preview(&evt, c.fetch_preview().await);
+                        emit_preview(&evt, c.fetch_preview(camera_index).await);
                     } else if elapsed > cap.duration + 25.0 {
                         capture = None;
                         let _ = evt.send(Event::Exposing { active: false });
@@ -317,14 +366,18 @@ struct Capture {
 
 async fn begin_capture(
     c: &AlpacaClient,
+    camera: u8,
     duration_s: f64,
     light: bool,
     evt: &Sender<Event>,
 ) -> Result<Capture, AlpacaError> {
-    let _ = c.stop_exposure().await;
-    c.start_exposure(duration_s, light).await?;
+    let cam = camera.min(1);
+    let _ = c.stop_exposure(cam).await;
+    c.start_exposure(cam, duration_s, light).await?;
     let _ = evt.send(Event::Exposing { active: true });
-    let _ = evt.send(Event::Info(format!("Pose de {duration_s:.1} s lancée.")));
+    let _ = evt.send(Event::Info(format!(
+        "Pose de {duration_s:.1} s sur caméra {cam}."
+    )));
     Ok(Capture {
         duration: duration_s,
         started: Instant::now(),

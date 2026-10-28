@@ -8,7 +8,7 @@ use tracing::debug;
 use super::preview::{decode_preview, PreviewFrame};
 use super::types::{
     check, clamp_focus_target, effective_focus_position, AlpacaError, AlpacaValue, AlpacaVoid,
-    ConfiguredDevice, FocuserStatus, ServerDescription, TelescopeStatus,
+    CameraStatus, ConfiguredDevice, FocuserStatus, ServerDescription, TelescopeStatus,
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -75,7 +75,7 @@ impl AlpacaClient {
         let cam = self
             .get_string("camera/0/name")
             .await
-            .unwrap_or_else(|_| "Caméra".into());
+            .unwrap_or_else(|_| "Caméra téléobjectif".into());
         Ok((tel, cam))
     }
 
@@ -87,11 +87,52 @@ impl AlpacaClient {
             .put_bool("focuser/0/connected", "Connected", false)
             .await;
         let _ = self
+            .put_bool("camera/1/connected", "Connected", false)
+            .await;
+        let _ = self
             .put_bool("camera/0/connected", "Connected", false)
             .await;
         let _ = self
             .put_bool("telescope/0/connected", "Connected", false)
             .await;
+    }
+
+    pub async fn connect_cameras(&self) -> [CameraStatus; 2] {
+        [
+            self.init_camera(0).await,
+            self.init_camera(1).await,
+        ]
+    }
+
+    async fn init_camera(&self, index: u8) -> CameraStatus {
+        let mut st = CameraStatus {
+            index,
+            ..CameraStatus::default()
+        };
+        match self
+            .put_bool(&camera_path(index, "connected"), "Connected", true)
+            .await
+        {
+            Ok(()) => st.present = true,
+            Err(err) if err.is_missing_device() => return st,
+            Err(err) => match self.get_bool(&camera_path(index, "connected")).await {
+                Ok(true) => st.present = true,
+                Ok(false) => {
+                    st.error = Some(err.to_string());
+                    return st;
+                }
+                Err(e2) if e2.is_missing_device() => return st,
+                Err(e2) => {
+                    st.error = Some(e2.to_string());
+                    return st;
+                }
+            },
+        }
+        st.name = self
+            .get_string(&camera_path(index, "name"))
+            .await
+            .unwrap_or_default();
+        st
     }
 
     pub async fn connect_focusers(&self) -> [FocuserStatus; 2] {
@@ -219,8 +260,10 @@ impl AlpacaClient {
         self.put(&focuser_path(index, "halt"), &[]).await
     }
 
-    pub async fn poll_status(&self) -> TelescopeStatus {
+    pub async fn poll_status(&self, camera: u8) -> TelescopeStatus {
+        let cam = camera.min(1);
         let mut s = TelescopeStatus::default();
+        s.camera_index = cam;
         s.ra_hours = self.get_f64("telescope/0/rightascension").await.ok();
         s.dec_deg = self.get_f64("telescope/0/declination").await.ok();
         s.altitude = self.get_f64("telescope/0/altitude").await.ok();
@@ -228,11 +271,11 @@ impl AlpacaClient {
         s.slewing = self.get_bool("telescope/0/slewing").await.ok();
         s.tracking = self.get_bool("telescope/0/tracking").await.ok();
         s.at_park = self.get_bool("telescope/0/atpark").await.ok();
-        s.ccd_temp = self.get_f64("camera/0/ccdtemperature").await.ok();
-        s.camera_state = self.get_i32("camera/0/camerastate").await.ok();
-        s.image_ready = self.get_bool("camera/0/imageready").await.ok();
-        s.camera_x = self.get_i32("camera/0/cameraxsize").await.ok();
-        s.camera_y = self.get_i32("camera/0/cameraysize").await.ok();
+        s.ccd_temp = self.get_f64(&camera_path(cam, "ccdtemperature")).await.ok();
+        s.camera_state = self.get_i32(&camera_path(cam, "camerastate")).await.ok();
+        s.image_ready = self.get_bool(&camera_path(cam, "imageready")).await.ok();
+        s.camera_x = self.get_i32(&camera_path(cam, "cameraxsize")).await.ok();
+        s.camera_y = self.get_i32(&camera_path(cam, "cameraysize")).await.ok();
         s
     }
 
@@ -263,9 +306,14 @@ impl AlpacaClient {
         self.put("telescope/0/abortslew", &[]).await
     }
 
-    pub async fn start_exposure(&self, duration_s: f64, light: bool) -> Result<(), AlpacaError> {
+    pub async fn start_exposure(
+        &self,
+        camera: u8,
+        duration_s: f64,
+        light: bool,
+    ) -> Result<(), AlpacaError> {
         self.put(
-            "camera/0/startexposure",
+            &camera_path(camera.min(1), "startexposure"),
             &[
                 ("Duration", format!("{duration_s:.3}")),
                 ("Light", bool_token(light).into()),
@@ -274,13 +322,14 @@ impl AlpacaClient {
         .await
     }
 
-    pub async fn stop_exposure(&self) -> Result<(), AlpacaError> {
-        self.put("camera/0/stopexposure", &[]).await
+    pub async fn stop_exposure(&self, camera: u8) -> Result<(), AlpacaError> {
+        self.put(&camera_path(camera.min(1), "stopexposure"), &[]).await
     }
 
-    pub async fn fetch_preview(&self) -> Result<PreviewFrame, AlpacaError> {
+    pub async fn fetch_preview(&self, camera: u8) -> Result<PreviewFrame, AlpacaError> {
         let txn = self.next_txn();
-        let url = format!("{}/api/v1/camera/0/imagearray", self.base);
+        let cam = camera.min(1);
+        let url = format!("{}/api/v1/camera/{cam}/imagearray", self.base);
         let resp = self
             .image_http
             .get(&url)
@@ -437,6 +486,10 @@ pub enum ConnectKind {
 
 fn focuser_path(index: u8, method: &str) -> String {
     format!("focuser/{index}/{method}")
+}
+
+fn camera_path(index: u8, method: &str) -> String {
+    format!("camera/{}/{method}", index.min(1))
 }
 
 fn bool_token(v: bool) -> &'static str {

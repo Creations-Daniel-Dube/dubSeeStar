@@ -6,7 +6,10 @@ use eframe::egui::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::alpaca::{camera_state_label, DiscoveredDevice, FocuserStatus, TelescopeStatus};
+use crate::alpaca::{
+    camera_state_label, paired_channel, CameraStatus, DiscoveredDevice, FocuserStatus,
+    TelescopeStatus,
+};
 use crate::config::{self, Config};
 use crate::i18n;
 use crate::worker::{Command, Event};
@@ -51,7 +54,8 @@ pub struct SeeStarApp {
     preview_caption: String,
     last_save: Instant,
     focusers: [FocuserStatus; 2],
-    selected_focuser: u8,
+    cameras: [CameraStatus; 2],
+    selected_optics: u8,
     focus_step: String,
     focus_goto: String,
     focuser_error: String,
@@ -99,7 +103,8 @@ impl SeeStarApp {
             preview_caption: String::new(),
             last_save: Instant::now(),
             focusers: Default::default(),
-            selected_focuser: 0,
+            cameras: Default::default(),
+            selected_optics: 0,
             focus_step,
             focus_goto: String::new(),
             focuser_error: String::new(),
@@ -185,6 +190,10 @@ impl SeeStarApp {
                     self.exposing = false;
                     self.status = TelescopeStatus::default();
                     self.focusers = Default::default();
+                    self.cameras = Default::default();
+                    self.selected_optics = 0;
+                    self.preview = None;
+                    self.preview_caption.clear();
                     self.focuser_error.clear();
                     self.banner = Banner::Empty;
                     self.log("Déconnecté.", false);
@@ -242,17 +251,8 @@ impl SeeStarApp {
                 Event::Info(msg) => self.log(msg, false),
                 Event::Focusers(focusers) => {
                     self.focusers = focusers;
-                    if !self.focusers[self.selected_focuser as usize].present {
-                        if let Some((i, _)) = self
-                            .focusers
-                            .iter()
-                            .enumerate()
-                            .find(|(_, f)| f.present)
-                        {
-                            self.selected_focuser = i as u8;
-                        }
-                    }
-                    if let Some(pos) = self.focusers[self.selected_focuser as usize].position {
+                    let idx = self.selected_optics as usize;
+                    if let Some(pos) = self.focusers.get(idx).and_then(|f| f.position) {
                         if self.focus_goto.trim().is_empty() {
                             self.focus_goto = pos.to_string();
                         }
@@ -261,6 +261,28 @@ impl SeeStarApp {
                 Event::FocuserError(msg) => {
                     self.focuser_error = msg.clone();
                     self.log(msg, true);
+                }
+                Event::Cameras(cameras) => {
+                    self.cameras = cameras;
+                    if let Some(cam) = self.cameras.get(self.selected_optics as usize) {
+                        if !cam.name.is_empty() {
+                            self.camera_label = cam.name.clone();
+                        }
+                    }
+                }
+                Event::Optics { index } => {
+                    let prev = self.selected_optics;
+                    self.selected_optics = paired_channel(index);
+                    if prev != self.selected_optics {
+                        self.preview = None;
+                        self.preview_caption.clear();
+                        self.focus_goto.clear();
+                    }
+                    if let Some(cam) = self.cameras.get(self.selected_optics as usize) {
+                        if !cam.name.is_empty() {
+                            self.camera_label = cam.name.clone();
+                        }
+                    }
                 }
             }
         }
@@ -460,6 +482,8 @@ impl eframe::App for SeeStarApp {
                     ui.separator();
                     self.ui_status(ui);
                     ui.separator();
+                    self.ui_optics(ui);
+                    ui.separator();
                     self.ui_goto(ui);
                     ui.separator();
                     self.ui_focus(ui);
@@ -469,7 +493,12 @@ impl eframe::App for SeeStarApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading(i18n::SECTION_PREVIEW);
+            let cam = if self.selected_optics == 0 {
+                i18n::CAMERA_0
+            } else {
+                i18n::CAMERA_1
+            };
+            ui.heading(format!("{} — {cam}", i18n::SECTION_PREVIEW));
             if self.preview_loading {
                 ui.label(i18n::PREVIEW_LOADING);
             } else if let Some(tex) = &self.preview {
@@ -552,6 +581,10 @@ impl SeeStarApp {
                 ui.weak(&self.server_label);
             }
             ui.weak(&self.connected_ip);
+            ui.weak(format!(
+                "Aperçu et pose : caméra {}",
+                self.status.camera_index
+            ));
         } else {
             ui.weak("Hors connexion.");
         }
@@ -637,6 +670,39 @@ impl SeeStarApp {
         });
     }
 
+    fn ui_optics(&mut self, ui: &mut Ui) {
+        ui.heading(i18n::SECTION_OPTICS);
+        ui.weak(i18n::OPTICS_PAIR);
+        let mut choice = self.selected_optics;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(
+                !self.connected || self.cameras[0].present,
+                |ui| {
+                    ui.radio_value(&mut choice, 0, i18n::CAMERA_0);
+                },
+            );
+            ui.add_enabled_ui(self.cameras[1].present, |ui| {
+                ui.radio_value(&mut choice, 1, i18n::CAMERA_1);
+            });
+        });
+        if choice != self.selected_optics {
+            self.selected_optics = choice;
+            self.preview = None;
+            self.preview_caption.clear();
+            self.send(Command::SelectOptics { index: choice });
+        }
+        if self.connected && !self.cameras[1].present {
+            ui.weak(i18n::CAMERA_MISSING);
+        } else if self.selected_optics == 1 {
+            ui.weak(i18n::CAMERA_WIDE_HINT);
+        }
+        if let Some(cam) = self.cameras.get(self.selected_optics as usize) {
+            if cam.present && !cam.name.is_empty() {
+                ui.weak(&cam.name);
+            }
+        }
+    }
+
     fn ui_exposure(&mut self, ui: &mut Ui) {
         ui.heading(i18n::SECTION_EXPOSURE);
         ui.horizontal(|ui| {
@@ -693,27 +759,17 @@ impl SeeStarApp {
             }
             return;
         }
-        if present.len() > 1 {
-            ui.horizontal(|ui| {
-                for i in present {
-                    let label = if i == 0 {
-                        i18n::FOCUS_0
-                    } else {
-                        i18n::FOCUS_1
-                    };
-                    ui.radio_value(&mut self.selected_focuser, i, label);
-                }
-            });
+        let idx = self.selected_optics;
+        let st = self.focusers[idx as usize].clone();
+        ui.label(if idx == 0 {
+            i18n::FOCUS_0
         } else {
-            let i = present[0];
-            self.selected_focuser = i;
-            ui.label(if i == 0 {
-                i18n::FOCUS_0
-            } else {
-                i18n::FOCUS_1
-            });
+            i18n::FOCUS_1
+        });
+        if !st.present {
+            ui.label(RichText::new(i18n::FOCUS_MISSING).color(Color32::from_rgb(230, 180, 120)));
+            return;
         }
-        let st = self.focusers[self.selected_focuser as usize].clone();
         if !st.name.trim().is_empty() {
             ui.weak(&st.name);
         }
@@ -753,7 +809,7 @@ impl SeeStarApp {
                 if ui.button(i18n::FOCUS_HALT).clicked() {
                     self.focuser_error.clear();
                     self.send(Command::FocuserHalt {
-                        index: self.selected_focuser,
+                        index: self.selected_optics,
                     });
                 }
             });
@@ -782,7 +838,7 @@ impl SeeStarApp {
                 return;
             }
         };
-        let cap = self.focusers[self.selected_focuser as usize]
+        let cap = self.focusers[self.selected_optics as usize]
             .max_increment
             .unwrap_or(10_000)
             .max(1);
@@ -790,7 +846,7 @@ impl SeeStarApp {
         self.focuser_error.clear();
         self.persist();
         self.send(Command::FocuserNudge {
-            index: self.selected_focuser,
+            index: self.selected_optics,
             delta,
         });
     }
@@ -805,7 +861,7 @@ impl SeeStarApp {
         };
         self.focuser_error.clear();
         self.send(Command::FocuserGoto {
-            index: self.selected_focuser,
+            index: self.selected_optics,
             position: pos,
         });
     }

@@ -7,6 +7,7 @@ pub const APP_SUBTITLE: &str = "Pilotage Alpaca du SeeStar S30 Pro";
 pub const SECTION_CONNECTION: &str = "Connexion";
 pub const SECTION_STATUS: &str = "Statut";
 pub const SECTION_GOTO: &str = "Pointage";
+pub const SECTION_OPTICS: &str = "Optique";
 pub const SECTION_FOCUS: &str = "Mise au point";
 pub const SECTION_EXPOSURE: &str = "Pose";
 pub const SECTION_PREVIEW: &str = "Aperçu";
@@ -90,3 +91,10 @@ pub const FOCUS_HINT: &str =
     "Réglage manuel. Après chaque pas, une pose courte met à jour l’aperçu (Alpaca n’offre pas de viseur temps réel).";
 pub const FOCUS_RELATIVE: &str = "Focuser relatif : chaque pas s’ajoute à la position courante.";
 pub const FOCUS_MAX: &str = "Course max";
+
+pub const CAMERA_0: &str = "Caméra 0 — téléobjectif";
+pub const CAMERA_1: &str = "Caméra 1 — grand-angle";
+pub const OPTICS_PAIR: &str =
+    "La pose et l’aperçu utilisent cette caméra ; le focuser du même numéro est couplé (0 avec 0, 1 avec 1).";
+pub const CAMERA_MISSING: &str = "Cette caméra n’est pas disponible.";
+pub const CAMERA_WIDE_HINT: &str = "Grand-angle : caméra/1 + focuser/1.";

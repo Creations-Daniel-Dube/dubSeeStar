@@ -90,6 +90,7 @@ pub struct TelescopeStatus {
     pub image_ready: Option<bool>,
     pub camera_x: Option<i32>,
     pub camera_y: Option<i32>,
+    pub camera_index: u8,
     pub telescope_name: String,
     #[allow(dead_code)]
     pub camera_name: String,
@@ -107,6 +108,19 @@ pub struct FocuserStatus {
     pub max_increment: Option<i32>,
     pub last_commanded: Option<i32>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct CameraStatus {
+    pub index: u8,
+    pub present: bool,
+    pub name: String,
+    pub error: Option<String>,
+}
+
+pub fn paired_channel(index: u8) -> u8 {
+    index.min(1)
 }
 
 /// Position pour le prochain pas : consigne locale si le firmware reste coincé à 0.
@@ -192,5 +206,12 @@ mod tests {
             ..FocuserStatus::default()
         };
         assert_eq!(effective_focus_position(&st2), Some(120));
+    }
+
+    #[test]
+    fn optics_are_paired_by_index() {
+        assert_eq!(super::paired_channel(0), 0);
+        assert_eq!(super::paired_channel(1), 1);
+        assert_eq!(super::paired_channel(9), 1);
     }
 }
