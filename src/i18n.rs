@@ -1,0 +1,70 @@
+//! Textes de l’interface — français réel, pas d’étiquettes techniques brutes.
+
+pub const WINDOW_TITLE: &str = "dubSeeStar — SeeStar";
+pub const APP_HEADING: &str = "dubSeeStar";
+pub const APP_SUBTITLE: &str = "Pilotage Alpaca du SeeStar S30 Pro";
+
+pub const SECTION_CONNECTION: &str = "Connexion";
+pub const SECTION_STATUS: &str = "Statut";
+pub const SECTION_GOTO: &str = "Pointage";
+pub const SECTION_EXPOSURE: &str = "Pose";
+pub const SECTION_PREVIEW: &str = "Aperçu";
+pub const SECTION_LOG: &str = "Journal";
+
+pub const MANUAL_IP: &str = "Adresse IP";
+pub const PORT: &str = "Port Alpaca";
+pub const SCAN: &str = "Rechercher sur le réseau";
+pub const CONNECT: &str = "Connecter";
+pub const DISCONNECT: &str = "Déconnecter";
+pub const FOUND_DEVICES: &str = "Appareils trouvés";
+pub const NO_DEVICE_YET: &str = "Aucun appareil listé pour le moment.";
+pub const USE_THIS: &str = "Utiliser";
+
+pub const BANNER_EMPTY: &str =
+    "Lancez une recherche sur le réseau, ou saisissez l’adresse IP du SeeStar puis Connecter.";
+pub const BANNER_SCANNING: &str = "Analyse du réseau local (UDP 32227 et sonde 10.0.0.1:32323)…";
+pub const BANNER_NOT_FOUND: &str = "Aucun SeeStar trouvé. Vérifiez qu’il est allumé, sur le même Wi‑Fi, et que Alpaca est activé.";
+pub const BANNER_CONNECTING: &str = "Connexion Alpaca en cours…";
+pub const BANNER_CONNECTED: &str = "Connecté.";
+pub const BANNER_SLEWING: &str = "Pointage en cours…";
+pub const BANNER_EXPOSING: &str = "Pose en cours…";
+pub const BANNER_HTTP: &str = "Erreur HTTP";
+pub const BANNER_ALPACA_OFF: &str = "Alpaca semble désactivé ou le télescope n’écoute pas le port 32323. Dans l’application officielle SeeStar : Moi → Gestion de l’appareil → Fonctions d’assistance → Alpaca. Activez Alpaca, quittez ensuite l’app officielle, puis réessayez.";
+
+pub const RA: &str = "Ascension droite";
+pub const DEC: &str = "Déclinaison";
+pub const ALT: &str = "Altitude";
+pub const AZ: &str = "Azimut";
+pub const SLEWING: &str = "Pointage";
+pub const TRACKING: &str = "Suivi";
+pub const AT_PARK: &str = "Au parc";
+pub const CCD_TEMP: &str = "Température du capteur";
+pub const CAMERA_STATE: &str = "État de la caméra";
+pub const YES: &str = "oui";
+pub const NO: &str = "non";
+pub const UNKNOWN: &str = "—";
+
+pub const RA_HINT: &str = "Heures décimales (0–24) ou h:m:s  —  ex. 5,591 ou 5:35:27";
+pub const DEC_HINT: &str = "Degrés décimaux (−90 à 90) ou d:m:s  —  ex. 22,02 ou 22:01:00";
+pub const GOTO: &str = "Pointer vers ces coordonnées";
+pub const ABORT_SLEW: &str = "Arrêter le pointage";
+pub const UNPARK_HINT: &str = "Le télescope est au parc : un déverrouillage (unpark) sera envoyé avant le pointage. Si le bras ne se déploie pas, initialisez-le une fois dans l’app officielle.";
+
+pub const DURATION: &str = "Durée (s)";
+pub const LIGHT_FRAME: &str = "Pose lumière";
+pub const START_EXPOSURE: &str = "Démarrer la pose";
+pub const STOP_EXPOSURE: &str = "Arrêter la pose";
+pub const REFRESH_PREVIEW: &str = "Rafraîchir l’aperçu";
+
+pub const PREVIEW_EMPTY: &str = "Aucun aperçu pour le moment. Lancez une pose, ou rafraîchissez si une image est déjà prête côté caméra.";
+pub const PREVIEW_LOADING: &str = "Téléchargement de l’aperçu…";
+pub const PREVIEW_UNAVAILABLE: &str = "Aperçu indisponible : le firmware n’a pas renvoyé de JPEG ni d’ImageBytes Alpaca (le tableau JSON brut est trop lourd, il n’est pas téléchargé).";
+
+pub const CAM_IDLE: &str = "repos";
+pub const CAM_WAIT: &str = "attente";
+pub const CAM_EXPOSE: &str = "pose";
+pub const CAM_READ: &str = "lecture";
+pub const CAM_DOWNLOAD: &str = "téléchargement";
+pub const CAM_ERROR: &str = "erreur";
+
+pub const LOG_CLEAR: &str = "Effacer le journal";

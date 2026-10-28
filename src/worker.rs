@@ -1,0 +1,269 @@
+use std::sync::mpsc::Sender;
+use std::time::Duration;
+
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::{interval, Instant};
+use tracing::{info, warn};
+
+use crate::alpaca::{
+    classify_connect_error, discover, AlpacaClient, AlpacaError, ConnectKind, DiscoveredDevice,
+    PreviewFrame, TelescopeStatus,
+};
+
+#[derive(Debug)]
+pub enum Command {
+    Scan { extra_ip: Option<String> },
+    Connect { ip: String, port: u16 },
+    Disconnect,
+    Goto { ra_hours: f64, dec_deg: f64 },
+    AbortSlew,
+    StartExposure { duration_s: f64, light: bool },
+    StopExposure,
+    FetchPreview,
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    ScanStarted,
+    ScanFinished { devices: Vec<DiscoveredDevice> },
+    Connecting { ip: String, port: u16 },
+    Connected { ip: String, port: u16, telescope: String, camera: String, server: String },
+    Disconnected,
+    Status(TelescopeStatus),
+    Preview(PreviewFrame),
+    PreviewUnavailable(String),
+    Slewing { active: bool },
+    Exposing { active: bool },
+    HttpError(String),
+    AlpacaDisabled(String),
+    Info(String),
+}
+
+pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
+    let mut client: Option<AlpacaClient> = None;
+    let mut poll = interval(Duration::from_secs(1));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut exposing_until: Option<Instant> = None;
+
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break; };
+                match cmd {
+                    Command::Scan { extra_ip } => {
+                        let _ = evt.send(Event::ScanStarted);
+                        let extra = extra_ip.clone();
+                        let devices = discover(extra.as_deref()).await;
+                        if devices.is_empty() {
+                            let _ = evt.send(Event::Info(
+                                "Aucun appareil Alpaca n’a répondu. Vous pouvez saisir l’IP manuellement.".into(),
+                            ));
+                        }
+                        let _ = evt.send(Event::ScanFinished { devices });
+                    }
+                    Command::Connect { ip, port } => {
+                        let _ = evt.send(Event::Connecting { ip: ip.clone(), port });
+                        match AlpacaClient::new(&ip, port) {
+                            Ok(c) => match c.connect_devices().await {
+                                Ok((telescope, camera)) => {
+                                    let server = c
+                                        .server_description()
+                                        .await
+                                        .ok()
+                                        .map(|d| {
+                                            format!(
+                                                "{} {}",
+                                                d.server_name,
+                                                d.manufacturer_version
+                                            )
+                                            .trim()
+                                            .to_string()
+                                        })
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| format!("{ip}:{port}"));
+                                    info!("Connecté à {server}");
+                                    let _ = evt.send(Event::Connected {
+                                        ip,
+                                        port,
+                                        telescope,
+                                        camera,
+                                        server,
+                                    });
+                                    if let Ok(st) = c.get_bool("telescope/0/connected").await {
+                                        let _ = st;
+                                    }
+                                    let mut status = c.poll_status().await;
+                                    status.telescope_name.clear();
+                                    let _ = evt.send(Event::Status(status));
+                                    client = Some(c);
+                                }
+                                Err(err) => {
+                                    emit_connect_fail(&evt, &err);
+                                    client = None;
+                                }
+                            },
+                            Err(err) => emit_connect_fail(&evt, &err),
+                        }
+                    }
+                    Command::Disconnect => {
+                        if let Some(c) = client.take() {
+                            c.disconnect_devices().await;
+                        }
+                        exposing_until = None;
+                        let _ = evt.send(Event::Disconnected);
+                    }
+                    Command::Goto { ra_hours, dec_deg } => {
+                        let Some(c) = client.as_ref() else {
+                            let _ = evt.send(Event::HttpError("Pas de connexion Alpaca.".into()));
+                            continue;
+                        };
+                        match do_goto(c, ra_hours, dec_deg, &evt).await {
+                            Ok(()) => {
+                                let _ = evt.send(Event::Slewing { active: true });
+                                let _ = evt.send(Event::Info(format!(
+                                    "Pointage demandé vers AD {ra_hours:.4} h, Déc {dec_deg:.3}°."
+                                )));
+                            }
+                            Err(err) => emit_cmd_fail(&evt, err),
+                        }
+                    }
+                    Command::AbortSlew => {
+                        let Some(c) = client.as_ref() else { continue; };
+                        match c.abort_slew().await {
+                            Ok(()) => {
+                                let _ = evt.send(Event::Slewing { active: false });
+                                let _ = evt.send(Event::Info("Pointage interrompu.".into()));
+                            }
+                            Err(err) => emit_cmd_fail(&evt, err),
+                        }
+                    }
+                    Command::StartExposure { duration_s, light } => {
+                        let Some(c) = client.as_ref() else {
+                            let _ = evt.send(Event::HttpError("Pas de connexion Alpaca.".into()));
+                            continue;
+                        };
+                        match c.start_exposure(duration_s, light).await {
+                            Ok(()) => {
+                                exposing_until = Some(
+                                    Instant::now() + Duration::from_secs_f64(duration_s.max(0.1) + 20.0),
+                                );
+                                let _ = evt.send(Event::Exposing { active: true });
+                                let _ = evt.send(Event::Info(format!(
+                                    "Pose de {duration_s:.1} s lancée."
+                                )));
+                            }
+                            Err(err) => emit_cmd_fail(&evt, err),
+                        }
+                    }
+                    Command::StopExposure => {
+                        let Some(c) = client.as_ref() else { continue; };
+                        exposing_until = None;
+                        match c.stop_exposure().await {
+                            Ok(()) => {
+                                let _ = evt.send(Event::Exposing { active: false });
+                                let _ = evt.send(Event::Info("Pose arrêtée.".into()));
+                            }
+                            Err(err) => emit_cmd_fail(&evt, err),
+                        }
+                    }
+                    Command::FetchPreview => {
+                        let Some(c) = client.as_ref() else { continue; };
+                        emit_preview(&evt, c.fetch_preview().await);
+                    }
+                }
+            }
+            _ = poll.tick() => {
+                let Some(c) = client.as_ref() else { continue; };
+                let status = c.poll_status().await;
+                if status.slewing == Some(false) {
+                    let _ = evt.send(Event::Slewing { active: false });
+                }
+                if status.camera_state == Some(0) || status.camera_state == Some(5) {
+                    if exposing_until.is_some() && status.image_ready != Some(true) {
+                        // pose peut être finie
+                    }
+                }
+                if exposing_until.is_some() {
+                    if status.image_ready == Some(true) {
+                        exposing_until = None;
+                        let _ = evt.send(Event::Exposing { active: false });
+                        emit_preview(&evt, c.fetch_preview().await);
+                    } else if exposing_until.is_some_and(|t| Instant::now() > t) {
+                        exposing_until = None;
+                        let _ = evt.send(Event::Exposing { active: false });
+                        let _ = evt.send(Event::Info(
+                            "Délai de pose dépassé — vérifiez l’état de la caméra.".into(),
+                        ));
+                    }
+                }
+                let _ = evt.send(Event::Status(status));
+            }
+        }
+    }
+}
+
+async fn do_goto(
+    c: &AlpacaClient,
+    ra_hours: f64,
+    dec_deg: f64,
+    evt: &Sender<Event>,
+) -> Result<(), AlpacaError> {
+    let parked = c.at_park().await.unwrap_or(false);
+    if parked {
+        let _ = evt.send(Event::Info(
+            "Télescope au parc : envoi du déverrouillage (unpark)…".into(),
+        ));
+        c.unpark().await?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    match c.slew_async(ra_hours, dec_deg).await {
+        Ok(()) => {
+            let _ = c.set_tracking(true).await;
+            Ok(())
+        }
+        Err(AlpacaError::Device { code: 1032, .. }) => {
+            let _ = evt.send(Event::Info(
+                "Erreur 1032 : tentative de déverrouillage puis nouvel essai…".into(),
+            ));
+            c.unpark().await?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            c.slew_async(ra_hours, dec_deg).await?;
+            let _ = c.set_tracking(true).await;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn emit_preview(evt: &Sender<Event>, result: Result<PreviewFrame, AlpacaError>) {
+    match result {
+        Ok(frame) => {
+            let _ = evt.send(Event::Preview(frame));
+        }
+        Err(AlpacaError::Preview(msg)) => {
+            let _ = evt.send(Event::PreviewUnavailable(msg));
+        }
+        Err(err) => emit_cmd_fail(evt, err),
+    }
+}
+
+fn emit_connect_fail(evt: &Sender<Event>, err: &AlpacaError) {
+    warn!("Connexion : {err}");
+    match classify_connect_error(err) {
+        ConnectKind::AlpacaOffOrOffline => {
+            let _ = evt.send(Event::AlpacaDisabled(err.to_string()));
+        }
+        ConnectKind::Http => {
+            let _ = evt.send(Event::HttpError(err.to_string()));
+        }
+    }
+}
+
+fn emit_cmd_fail(evt: &Sender<Event>, err: AlpacaError) {
+    warn!("{err}");
+    if err.is_unreachable() {
+        let _ = evt.send(Event::AlpacaDisabled(err.to_string()));
+    } else {
+        let _ = evt.send(Event::HttpError(err.to_string()));
+    }
+}

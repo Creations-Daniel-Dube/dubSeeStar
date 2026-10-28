@@ -1,0 +1,333 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use serde::de::DeserializeOwned;
+use tracing::debug;
+
+use super::preview::{decode_preview, PreviewFrame};
+use super::types::{
+    check, AlpacaError, AlpacaValue, AlpacaVoid, ConfiguredDevice, ServerDescription,
+    TelescopeStatus,
+};
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const IMAGE_TIMEOUT: Duration = Duration::from_secs(25);
+
+pub struct AlpacaClient {
+    http: reqwest::Client,
+    image_http: reqwest::Client,
+    base: String,
+    client_id: u32,
+    txn: AtomicU32,
+}
+
+impl AlpacaClient {
+    pub fn new(ip: &str, port: u16) -> Result<Self, AlpacaError> {
+        let http = reqwest::Client::builder()
+            .timeout(DEFAULT_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .no_proxy()
+            .build()
+            .map_err(|e| AlpacaError::Other(e.to_string()))?;
+        let image_http = reqwest::Client::builder()
+            .timeout(IMAGE_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .no_proxy()
+            .build()
+            .map_err(|e| AlpacaError::Other(e.to_string()))?;
+        Ok(Self {
+            http,
+            image_http,
+            base: format!("http://{ip}:{port}"),
+            client_id: 7,
+            txn: AtomicU32::new(1),
+        })
+    }
+
+    fn next_txn(&self) -> u32 {
+        self.txn.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub async fn configured_devices(&self) -> Result<Vec<ConfiguredDevice>, AlpacaError> {
+        let v: AlpacaValue<Vec<ConfiguredDevice>> =
+            self.get_json("/management/v1/configureddevices").await?;
+        check(v.error_number, &v.error_message)?;
+        Ok(v.value)
+    }
+
+    pub async fn server_description(&self) -> Result<ServerDescription, AlpacaError> {
+        let v: AlpacaValue<ServerDescription> = self.get_json("/management/v1/description").await?;
+        check(v.error_number, &v.error_message)?;
+        Ok(v.value)
+    }
+
+    pub async fn connect_devices(&self) -> Result<(String, String), AlpacaError> {
+        self.put_bool("telescope/0/connected", "Connected", true)
+            .await?;
+        self.put_bool("camera/0/connected", "Connected", true)
+            .await?;
+        let tel = self
+            .get_string("telescope/0/name")
+            .await
+            .unwrap_or_else(|_| "Télescope".into());
+        let cam = self
+            .get_string("camera/0/name")
+            .await
+            .unwrap_or_else(|_| "Caméra".into());
+        Ok((tel, cam))
+    }
+
+    pub async fn disconnect_devices(&self) {
+        let _ = self
+            .put_bool("camera/0/connected", "Connected", false)
+            .await;
+        let _ = self
+            .put_bool("telescope/0/connected", "Connected", false)
+            .await;
+    }
+
+    pub async fn poll_status(&self) -> TelescopeStatus {
+        let mut s = TelescopeStatus::default();
+        s.ra_hours = self.get_f64("telescope/0/rightascension").await.ok();
+        s.dec_deg = self.get_f64("telescope/0/declination").await.ok();
+        s.altitude = self.get_f64("telescope/0/altitude").await.ok();
+        s.azimuth = self.get_f64("telescope/0/azimuth").await.ok();
+        s.slewing = self.get_bool("telescope/0/slewing").await.ok();
+        s.tracking = self.get_bool("telescope/0/tracking").await.ok();
+        s.at_park = self.get_bool("telescope/0/atpark").await.ok();
+        s.ccd_temp = self.get_f64("camera/0/ccdtemperature").await.ok();
+        s.camera_state = self.get_i32("camera/0/camerastate").await.ok();
+        s.image_ready = self.get_bool("camera/0/imageready").await.ok();
+        s.camera_x = self.get_i32("camera/0/cameraxsize").await.ok();
+        s.camera_y = self.get_i32("camera/0/cameraysize").await.ok();
+        s
+    }
+
+    pub async fn at_park(&self) -> Result<bool, AlpacaError> {
+        self.get_bool("telescope/0/atpark").await
+    }
+
+    pub async fn unpark(&self) -> Result<(), AlpacaError> {
+        self.put("telescope/0/unpark", &[]).await
+    }
+
+    pub async fn set_tracking(&self, on: bool) -> Result<(), AlpacaError> {
+        self.put_bool("telescope/0/tracking", "Tracking", on).await
+    }
+
+    pub async fn slew_async(&self, ra_hours: f64, dec_deg: f64) -> Result<(), AlpacaError> {
+        self.put(
+            "telescope/0/slewtocoordinatesasync",
+            &[
+                ("RightAscension", format!("{ra_hours:.8}")),
+                ("Declination", format!("{dec_deg:.8}")),
+            ],
+        )
+        .await
+    }
+
+    pub async fn abort_slew(&self) -> Result<(), AlpacaError> {
+        self.put("telescope/0/abortslew", &[]).await
+    }
+
+    pub async fn start_exposure(&self, duration_s: f64, light: bool) -> Result<(), AlpacaError> {
+        self.put(
+            "camera/0/startexposure",
+            &[
+                ("Duration", format!("{duration_s:.3}")),
+                ("Light", bool_token(light).into()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn stop_exposure(&self) -> Result<(), AlpacaError> {
+        self.put("camera/0/stopexposure", &[]).await
+    }
+
+    pub async fn fetch_preview(&self) -> Result<PreviewFrame, AlpacaError> {
+        let txn = self.next_txn();
+        let url = format!("{}/api/v1/camera/0/imagearray", self.base);
+        let resp = self
+            .image_http
+            .get(&url)
+            .header(
+                "Accept",
+                "image/jpeg, application/imagebytes, application/octet-stream",
+            )
+            .query(&[
+                ("ClientID", self.client_id.to_string()),
+                ("ClientTransactionID", txn.to_string()),
+            ])
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let message = resp.text().await.unwrap_or_default();
+            return Err(AlpacaError::Http {
+                status: status.as_u16(),
+                message: truncate(&message, 400),
+            });
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        if let Some(ref c) = ct {
+            if c.to_ascii_lowercase().contains("json") {
+                return Err(AlpacaError::Preview(
+                    "Aperçu JPEG/ImageBytes indisponible (le firmware propose seulement le JSON imagearray, trop lourd).".into(),
+                ));
+            }
+        }
+        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        decode_preview(&bytes, ct.as_deref())
+    }
+
+    async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, AlpacaError> {
+        let txn = self.next_txn();
+        let url = format!("{}{path}", self.base);
+        debug!("GET {url}");
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[
+                ("ClientID", self.client_id.to_string()),
+                ("ClientTransactionID", txn.to_string()),
+            ])
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+        self.parse_response(resp).await
+    }
+
+    pub async fn get_bool(&self, device_path: &str) -> Result<bool, AlpacaError> {
+        let v: AlpacaValue<bool> = self.get_json(&format!("/api/v1/{device_path}")).await?;
+        check(v.error_number, &v.error_message)?;
+        Ok(v.value)
+    }
+
+    pub async fn get_f64(&self, device_path: &str) -> Result<f64, AlpacaError> {
+        let v: AlpacaValue<f64> = self.get_json(&format!("/api/v1/{device_path}")).await?;
+        check(v.error_number, &v.error_message)?;
+        Ok(v.value)
+    }
+
+    pub async fn get_i32(&self, device_path: &str) -> Result<i32, AlpacaError> {
+        let v: AlpacaValue<serde_json::Value> =
+            self.get_json(&format!("/api/v1/{device_path}")).await?;
+        check(v.error_number, &v.error_message)?;
+        match v.value {
+            serde_json::Value::Number(n) => n
+                .as_i64()
+                .map(|i| i as i32)
+                .or_else(|| n.as_f64().map(|f| f as i32))
+                .ok_or_else(|| AlpacaError::Decode("entier attendu".into())),
+            other => Err(AlpacaError::Decode(format!("entier attendu, reçu {other}"))),
+        }
+    }
+
+    pub async fn get_string(&self, device_path: &str) -> Result<String, AlpacaError> {
+        let v: AlpacaValue<String> = self.get_json(&format!("/api/v1/{device_path}")).await?;
+        check(v.error_number, &v.error_message)?;
+        Ok(v.value)
+    }
+
+    async fn put(&self, device_path: &str, extra: &[(&str, String)]) -> Result<(), AlpacaError> {
+        let txn = self.next_txn();
+        let url = format!("{}/api/v1/{device_path}", self.base);
+        let mut form: Vec<(String, String)> = vec![
+            ("ClientID".into(), self.client_id.to_string()),
+            ("ClientTransactionID".into(), txn.to_string()),
+        ];
+        for (k, v) in extra {
+            form.push(((*k).to_string(), v.clone()));
+        }
+        debug!("PUT {url}");
+        let resp = self
+            .http
+            .put(&url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .form(&form)
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+        let void: AlpacaVoid = self.parse_response(resp).await?;
+        check(void.error_number, &void.error_message)
+    }
+
+    async fn put_bool(&self, device_path: &str, key: &str, value: bool) -> Result<(), AlpacaError> {
+        self.put(device_path, &[(key, bool_token(value).into())])
+            .await
+    }
+
+    async fn parse_response<T: DeserializeOwned>(
+        &self,
+        resp: reqwest::Response,
+    ) -> Result<T, AlpacaError> {
+        let status = resp.status();
+        let text = resp.text().await.map_err(map_reqwest)?;
+        if !status.is_success() {
+            return Err(AlpacaError::Http {
+                status: status.as_u16(),
+                message: truncate(&text, 400),
+            });
+        }
+        serde_json::from_str(&text).map_err(|e| AlpacaError::Decode(format!("{e} — {text}")))
+    }
+}
+
+pub fn classify_connect_error(err: &AlpacaError) -> ConnectKind {
+    match err {
+        AlpacaError::Unreachable(_) => ConnectKind::AlpacaOffOrOffline,
+        AlpacaError::Http { status, .. }
+            if *status == StatusCode::NOT_FOUND.as_u16()
+                || *status == StatusCode::BAD_GATEWAY.as_u16() =>
+        {
+            ConnectKind::AlpacaOffOrOffline
+        }
+        AlpacaError::Http { .. } => ConnectKind::Http,
+        _ => ConnectKind::Http,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectKind {
+    AlpacaOffOrOffline,
+    Http,
+}
+
+fn bool_token(v: bool) -> &'static str {
+    // Recette validée sur S30 Pro (ARGOS) : true/false en minuscules.
+    if v {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+fn map_reqwest(err: reqwest::Error) -> AlpacaError {
+    if err.is_connect() || err.is_timeout() || err.is_request() {
+        AlpacaError::Unreachable(err.without_url().to_string())
+    } else {
+        AlpacaError::Other(err.without_url().to_string())
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= n {
+        t.to_string()
+    } else {
+        let cut: String = t.chars().take(n).collect();
+        format!("{cut}…")
+    }
+}
+
