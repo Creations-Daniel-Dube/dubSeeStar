@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::alpaca::{camera_state_label, DiscoveredDevice, TelescopeStatus};
+use crate::alpaca::{camera_state_label, DiscoveredDevice, FocuserStatus, TelescopeStatus};
 use crate::config::{self, Config};
 use crate::i18n;
 use crate::worker::{Command, Event};
@@ -50,6 +50,11 @@ pub struct SeeStarApp {
     preview: Option<TextureHandle>,
     preview_caption: String,
     last_save: Instant,
+    focusers: [FocuserStatus; 2],
+    selected_focuser: u8,
+    focus_step: String,
+    focus_goto: String,
+    focuser_error: String,
 }
 
 struct LogLine {
@@ -66,6 +71,7 @@ impl SeeStarApp {
         config: Config,
     ) -> Self {
         apply_theme(&cc.egui_ctx);
+        let focus_step = config.last_focus_step.to_string();
         Self {
             cmd,
             evt,
@@ -92,6 +98,11 @@ impl SeeStarApp {
             preview: None,
             preview_caption: String::new(),
             last_save: Instant::now(),
+            focusers: Default::default(),
+            selected_focuser: 0,
+            focus_step,
+            focus_goto: String::new(),
+            focuser_error: String::new(),
         }
     }
 
@@ -173,6 +184,8 @@ impl SeeStarApp {
                     self.slewing = false;
                     self.exposing = false;
                     self.status = TelescopeStatus::default();
+                    self.focusers = Default::default();
+                    self.focuser_error.clear();
                     self.banner = Banner::Empty;
                     self.log("Déconnecté.", false);
                 }
@@ -229,6 +242,28 @@ impl SeeStarApp {
                     self.log(msg, true);
                 }
                 Event::Info(msg) => self.log(msg, false),
+                Event::Focusers(focusers) => {
+                    self.focusers = focusers;
+                    if !self.focusers[self.selected_focuser as usize].present {
+                        if let Some((i, _)) = self
+                            .focusers
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.present)
+                        {
+                            self.selected_focuser = i as u8;
+                        }
+                    }
+                    if let Some(pos) = self.focusers[self.selected_focuser as usize].position {
+                        if self.focus_goto.trim().is_empty() {
+                            self.focus_goto = pos.to_string();
+                        }
+                    }
+                }
+                Event::FocuserError(msg) => {
+                    self.focuser_error = msg.clone();
+                    self.log(msg, true);
+                }
             }
         }
     }
@@ -259,6 +294,9 @@ impl SeeStarApp {
         self.config.last_dec = self.dec_input.clone();
         if let Ok(d) = config::parse_float_field(&self.duration_s) {
             self.config.last_exposure_s = d;
+        }
+        if let Ok(step) = self.focus_step.trim().parse::<i32>() {
+            self.config.last_focus_step = step.clamp(1, 10_000);
         }
         self.config.save();
         self.last_save = Instant::now();
@@ -425,6 +463,8 @@ impl eframe::App for SeeStarApp {
                     self.ui_status(ui);
                     ui.separator();
                     self.ui_goto(ui);
+                    ui.separator();
+                    self.ui_focus(ui);
                     ui.separator();
                     self.ui_exposure(ui);
                 });
@@ -623,6 +663,152 @@ impl SeeStarApp {
                     self.send(Command::FetchPreview);
                 }
             });
+        });
+    }
+
+    fn ui_focus(&mut self, ui: &mut Ui) {
+        ui.heading(i18n::SECTION_FOCUS);
+        ui.weak(i18n::FOCUS_HINT);
+        if !self.connected {
+            ui.label(i18n::FOCUS_DISCONNECTED);
+            return;
+        }
+        let present: Vec<u8> = self
+            .focusers
+            .iter()
+            .filter(|f| f.present)
+            .map(|f| f.index)
+            .collect();
+        if present.is_empty() {
+            ui.label(RichText::new(i18n::FOCUS_MISSING).color(Color32::from_rgb(230, 180, 120)));
+            if let Some(err) = self
+                .focusers
+                .iter()
+                .find_map(|f| f.error.as_ref())
+            {
+                ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 170, 120)));
+            }
+            if !self.focuser_error.is_empty() {
+                ui.label(
+                    RichText::new(&self.focuser_error).color(Color32::from_rgb(255, 170, 120)),
+                );
+            }
+            return;
+        }
+        if present.len() > 1 {
+            ui.horizontal(|ui| {
+                for i in present {
+                    let label = if i == 0 {
+                        i18n::FOCUS_0
+                    } else {
+                        i18n::FOCUS_1
+                    };
+                    ui.radio_value(&mut self.selected_focuser, i, label);
+                }
+            });
+        } else {
+            let i = present[0];
+            self.selected_focuser = i;
+            ui.label(if i == 0 {
+                i18n::FOCUS_0
+            } else {
+                i18n::FOCUS_1
+            });
+        }
+        let st = self.focusers[self.selected_focuser as usize].clone();
+        if !st.name.trim().is_empty() {
+            ui.weak(&st.name);
+        }
+        kv(
+            ui,
+            i18n::FOCUS_POSITION,
+            st.position
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| i18n::FOCUS_POS_UNKNOWN.into()),
+        );
+        if let Some(max) = st.max_step {
+            kv(ui, i18n::FOCUS_MAX, max.to_string());
+        }
+        let moving = st.is_moving == Some(true);
+        ui.label(if moving {
+            RichText::new(i18n::FOCUS_MOVING).color(Color32::from_rgb(255, 210, 120))
+        } else {
+            RichText::new(i18n::FOCUS_IDLE).weak()
+        });
+        if st.absolute == Some(false) {
+            ui.weak(i18n::FOCUS_RELATIVE);
+        }
+        ui.horizontal(|ui| {
+            ui.label(i18n::FOCUS_STEP);
+            ui.add(egui::TextEdit::singleline(&mut self.focus_step).desired_width(70.0));
+        });
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!moving, |ui| {
+                if ui.button(i18n::FOCUS_IN).clicked() {
+                    self.on_focus_nudge(-1);
+                }
+                if ui.button(i18n::FOCUS_OUT).clicked() {
+                    self.on_focus_nudge(1);
+                }
+            });
+            ui.add_enabled_ui(moving, |ui| {
+                if ui.button(i18n::FOCUS_HALT).clicked() {
+                    self.focuser_error.clear();
+                    self.send(Command::FocuserHalt {
+                        index: self.selected_focuser,
+                    });
+                }
+            });
+        });
+        if st.absolute != Some(false) {
+            ui.horizontal(|ui| {
+                ui.label(i18n::FOCUS_ABS);
+                ui.add(egui::TextEdit::singleline(&mut self.focus_goto).desired_width(80.0));
+                ui.add_enabled_ui(!moving, |ui| {
+                    if ui.button(i18n::FOCUS_ABS_GO).clicked() {
+                        self.on_focus_goto();
+                    }
+                });
+            });
+        }
+        if !self.focuser_error.is_empty() {
+            ui.label(RichText::new(&self.focuser_error).color(Color32::from_rgb(255, 170, 120)));
+        }
+    }
+
+    fn on_focus_nudge(&mut self, sign: i32) {
+        let step = match self.focus_step.trim().replace(',', ".").parse::<f64>() {
+            Ok(v) if v >= 1.0 => v.round() as i32,
+            _ => {
+                self.focuser_error = "Le pas doit être un entier ≥ 1.".into();
+                return;
+            }
+        };
+        let cap = self.focusers[self.selected_focuser as usize]
+            .max_increment
+            .unwrap_or(10_000)
+            .max(1);
+        let delta = (step.clamp(1, cap)) * sign;
+        self.focuser_error.clear();
+        self.persist();
+        self.send(Command::FocuserNudge {
+            index: self.selected_focuser,
+            delta,
+        });
+    }
+
+    fn on_focus_goto(&mut self) {
+        let pos = match self.focus_goto.trim().replace(',', ".").parse::<f64>() {
+            Ok(v) => v.round() as i32,
+            Err(_) => {
+                self.focuser_error = "Position cible invalide.".into();
+                return;
+            }
+        };
+        self.focuser_error.clear();
+        self.send(Command::FocuserGoto {
+            index: self.selected_focuser,
+            position: pos,
         });
     }
 }

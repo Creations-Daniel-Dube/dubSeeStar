@@ -9,6 +9,8 @@ pub struct Config {
     pub last_ra: String,
     pub last_dec: String,
     pub last_exposure_s: f64,
+    #[serde(default = "default_focus_step")]
+    pub last_focus_step: i32,
 }
 
 impl Default for Config {
@@ -19,8 +21,13 @@ impl Default for Config {
             last_ra: "0".into(),
             last_dec: "0".into(),
             last_exposure_s: 2.0,
+            last_focus_step: default_focus_step(),
         }
     }
+}
+
+fn default_focus_step() -> i32 {
+    50
 }
 
 impl Config {

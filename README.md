@@ -48,8 +48,9 @@ Si le port 32323 refuse la connexion, l’application affiche un état **Alpaca 
 ## Fonctions de cette version
 
 - Découverte LAN : UDP 32227 (toutes les interfaces IPv4) + sonde `10.0.0.1:32323` + balayage /24 + IP manuelle
-- Connexion `telescope/0` et `camera/0`
+- Connexion `telescope/0` et `camera/0` ; `focuser/0` et `focuser/1` s’ils existent
 - Pointage : `unpark` si besoin, `slewtocoordinatesasync`, `abortslew`
+- Mise au point : pas rentrer/sortir (`move`), position, `ismoving`, `halt` (pas d’autofocus)
 - Pose : `startexposure` / `stopexposure`
 - Aperçu JPEG ou ImageBytes Alpaca ; sinon message d’absence / d’erreur (pas de JSON `imagearray` de 8 MP)
 - Statut : AD/Déc, alt/az, pointage, suivi, au parc, température du capteur

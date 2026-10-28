@@ -21,6 +21,14 @@ impl AlpacaError {
     pub fn is_unreachable(&self) -> bool {
         matches!(self, Self::Unreachable(_))
     }
+
+    pub fn is_missing_device(&self) -> bool {
+        match self {
+            Self::Http { status, .. } if *status == 404 || *status == 400 => true,
+            Self::Device { code, .. } if matches!(*code, 1024 | 1036) => true,
+            _ => false,
+        }
+    }
 }
 
 
@@ -87,6 +95,28 @@ pub struct TelescopeStatus {
     pub camera_name: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct FocuserStatus {
+    pub index: u8,
+    pub present: bool,
+    pub name: String,
+    pub position: Option<i32>,
+    pub is_moving: Option<bool>,
+    pub absolute: Option<bool>,
+    pub max_step: Option<i32>,
+    pub max_increment: Option<i32>,
+    pub error: Option<String>,
+}
+
+/// Cible de `Move` pour un focuser absolu : `position + delta`, bornée à `[0, maxstep]`.
+pub fn clamp_focus_target(current: i32, delta: i32, max_step: Option<i32>) -> i32 {
+    let target = current.saturating_add(delta);
+    match max_step {
+        Some(max) if max > 0 => target.clamp(0, max),
+        _ => target.max(0),
+    }
+}
+
 pub fn camera_state_label(state: i32) -> &'static str {
     match state {
         0 => crate::i18n::CAM_IDLE,
@@ -118,9 +148,23 @@ pub fn check(error_number: i32, error_message: &str) -> Result<(), AlpacaError> 
 fn default_alpaca_message(code: i32) -> &'static str {
     match code {
         1024 => "Propriété non implémentée par le firmware.",
+        1031 => "L’appareil Alpaca n’est pas encore connecté.",
         1032 => "Le télescope n’est pas initialisé — déverrouillez-le (unpark) d’abord, ou ouvrez-le une fois dans l’app officielle.",
         1036 => "Action non implémentée par le firmware.",
         1279 => "Commande refusée (cible sous l’horizon, ou état incompatible).",
         _ => "Erreur Alpaca.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_focus_target;
+
+    #[test]
+    fn focus_target_clamps() {
+        assert_eq!(clamp_focus_target(100, 50, Some(120)), 120);
+        assert_eq!(clamp_focus_target(10, -50, Some(1000)), 0);
+        assert_eq!(clamp_focus_target(200, 25, None), 225);
+        assert_eq!(clamp_focus_target(80, 10, Some(0)), 90);
     }
 }

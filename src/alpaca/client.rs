@@ -7,8 +7,8 @@ use tracing::debug;
 
 use super::preview::{decode_preview, PreviewFrame};
 use super::types::{
-    check, AlpacaError, AlpacaValue, AlpacaVoid, ConfiguredDevice, ServerDescription,
-    TelescopeStatus,
+    check, clamp_focus_target, AlpacaError, AlpacaValue, AlpacaVoid, ConfiguredDevice,
+    FocuserStatus, ServerDescription, TelescopeStatus,
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -50,7 +50,6 @@ impl AlpacaClient {
         self.txn.fetch_add(1, Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
     pub async fn configured_devices(&self) -> Result<Vec<ConfiguredDevice>, AlpacaError> {
         let v: AlpacaValue<Vec<ConfiguredDevice>> =
             self.get_json("/management/v1/configureddevices").await?;
@@ -82,11 +81,136 @@ impl AlpacaClient {
 
     pub async fn disconnect_devices(&self) {
         let _ = self
+            .put_bool("focuser/1/connected", "Connected", false)
+            .await;
+        let _ = self
+            .put_bool("focuser/0/connected", "Connected", false)
+            .await;
+        let _ = self
             .put_bool("camera/0/connected", "Connected", false)
             .await;
         let _ = self
             .put_bool("telescope/0/connected", "Connected", false)
             .await;
+    }
+
+    pub async fn connect_focusers(&self) -> [FocuserStatus; 2] {
+        if let Ok(devs) = self.configured_devices().await {
+            let listed: Vec<String> = devs
+                .iter()
+                .filter(|d| d.device_type.eq_ignore_ascii_case("focuser"))
+                .map(|d| format!("{}#{}", d.device_name, d.device_number))
+                .collect();
+            debug!("Focusers Alpaca annoncés : {listed:?}");
+        }
+        [
+            self.init_focuser(0).await,
+            self.init_focuser(1).await,
+        ]
+    }
+
+    async fn init_focuser(&self, index: u8) -> FocuserStatus {
+        let mut st = FocuserStatus {
+            index,
+            ..FocuserStatus::default()
+        };
+        match self
+            .put_bool(&focuser_path(index, "connected"), "Connected", true)
+            .await
+        {
+            Ok(()) => st.present = true,
+            Err(err) if err.is_missing_device() => return st,
+            Err(err) => match self.get_bool(&focuser_path(index, "connected")).await {
+                Ok(true) => st.present = true,
+                Ok(false) => {
+                    st.error = Some(err.to_string());
+                    return st;
+                }
+                Err(e2) if e2.is_missing_device() => return st,
+                Err(e2) => {
+                    st.error = Some(e2.to_string());
+                    return st;
+                }
+            },
+        }
+        st.name = self
+            .get_string(&focuser_path(index, "name"))
+            .await
+            .unwrap_or_default();
+        st.absolute = self.get_bool(&focuser_path(index, "absolute")).await.ok();
+        st.max_step = self
+            .get_i32(&focuser_path(index, "maxstep"))
+            .await
+            .ok()
+            .filter(|&m| m > 0);
+        st.max_increment = self
+            .get_i32(&focuser_path(index, "maxincrement"))
+            .await
+            .ok()
+            .filter(|&m| m > 0);
+        st.position = self.get_i32(&focuser_path(index, "position")).await.ok();
+        if st.position.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            st.position = self.get_i32(&focuser_path(index, "position")).await.ok();
+        }
+        st.is_moving = self.get_bool(&focuser_path(index, "ismoving")).await.ok();
+        st
+    }
+
+    pub async fn poll_focuser(&self, prev: &FocuserStatus) -> FocuserStatus {
+        if !prev.present {
+            return prev.clone();
+        }
+        let mut st = prev.clone();
+        match self.get_i32(&focuser_path(st.index, "position")).await {
+            Ok(p) => {
+                st.position = Some(p);
+                st.error = None;
+            }
+            Err(err) if err.is_missing_device() => {
+                st.present = false;
+                st.error = Some(err.to_string());
+                return st;
+            }
+            Err(_) => {}
+        }
+        if let Ok(moving) = self.get_bool(&focuser_path(st.index, "ismoving")).await {
+            st.is_moving = Some(moving);
+        }
+        st
+    }
+
+    pub async fn focuser_nudge(
+        &self,
+        index: u8,
+        delta: i32,
+        status: &FocuserStatus,
+    ) -> Result<i32, AlpacaError> {
+        if status.absolute == Some(false) {
+            self.focuser_move(index, delta).await?;
+            return Ok(status.position.unwrap_or(0).saturating_add(delta));
+        }
+        let current = status.position.ok_or_else(|| {
+            AlpacaError::Other(
+                "Position inconnue : impossible d’envoyer un pas (focuser absolu sans Position)."
+                    .into(),
+            )
+        })?;
+        let target = clamp_focus_target(current, delta, status.max_step);
+        self.focuser_move(index, target).await?;
+        Ok(target)
+    }
+
+    pub async fn focuser_move(&self, index: u8, position: i32) -> Result<(), AlpacaError> {
+        self.put(
+            &focuser_path(index, "move"),
+            &[("Position", position.to_string())],
+        )
+        .await
+    }
+
+    pub async fn focuser_halt(&self, index: u8) -> Result<(), AlpacaError> {
+        self.put(&focuser_path(index, "halt"), &[]).await
     }
 
     pub async fn poll_status(&self) -> TelescopeStatus {
@@ -303,6 +427,10 @@ pub fn classify_connect_error(err: &AlpacaError) -> ConnectKind {
 pub enum ConnectKind {
     AlpacaOffOrOffline,
     Http,
+}
+
+fn focuser_path(index: u8, method: &str) -> String {
+    format!("focuser/{index}/{method}")
 }
 
 fn bool_token(v: bool) -> &'static str {

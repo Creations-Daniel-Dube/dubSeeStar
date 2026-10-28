@@ -7,6 +7,7 @@ pub const APP_SUBTITLE: &str = "Pilotage Alpaca du SeeStar S30 Pro";
 pub const SECTION_CONNECTION: &str = "Connexion";
 pub const SECTION_STATUS: &str = "Statut";
 pub const SECTION_GOTO: &str = "Pointage";
+pub const SECTION_FOCUS: &str = "Mise au point";
 pub const SECTION_EXPOSURE: &str = "Pose";
 pub const SECTION_PREVIEW: &str = "Aperçu";
 pub const SECTION_LOG: &str = "Journal";
@@ -69,3 +70,23 @@ pub const CAM_DOWNLOAD: &str = "téléchargement";
 pub const CAM_ERROR: &str = "erreur";
 
 pub const LOG_CLEAR: &str = "Effacer le journal";
+
+pub const FOCUS_0: &str = "Focuser 0 — téléobjectif";
+pub const FOCUS_1: &str = "Focuser 1 — grand-angle";
+pub const FOCUS_POSITION: &str = "Position";
+pub const FOCUS_MOVING: &str = "En mouvement…";
+pub const FOCUS_IDLE: &str = "À l’arrêt";
+pub const FOCUS_STEP: &str = "Pas";
+pub const FOCUS_IN: &str = "Rentrer (−)";
+pub const FOCUS_OUT: &str = "Sortir (+)";
+pub const FOCUS_HALT: &str = "Arrêter";
+pub const FOCUS_ABS: &str = "Aller à";
+pub const FOCUS_ABS_GO: &str = "Déplacer";
+pub const FOCUS_MISSING: &str =
+    "Aucun focuser Alpaca n’est disponible (focuser/0 et focuser/1 absents ou en erreur).";
+pub const FOCUS_DISCONNECTED: &str = "Connectez le télescope pour commander la mise au point.";
+pub const FOCUS_POS_UNKNOWN: &str = "Le firmware ne fournit pas la position.";
+pub const FOCUS_HINT: &str =
+    "Réglage manuel par pas. L’autofocus n’est pas encore proposé.";
+pub const FOCUS_RELATIVE: &str = "Focuser relatif : chaque pas s’ajoute à la position courante.";
+pub const FOCUS_MAX: &str = "Course max";

@@ -7,7 +7,7 @@ use tracing::{info, warn};
 
 use crate::alpaca::{
     classify_connect_error, discover, AlpacaClient, AlpacaError, ConnectKind, DiscoveredDevice,
-    PreviewFrame, TelescopeStatus,
+    FocuserStatus, PreviewFrame, TelescopeStatus,
 };
 
 #[derive(Debug)]
@@ -20,6 +20,9 @@ pub enum Command {
     StartExposure { duration_s: f64, light: bool },
     StopExposure,
     FetchPreview,
+    FocuserNudge { index: u8, delta: i32 },
+    FocuserGoto { index: u8, position: i32 },
+    FocuserHalt { index: u8 },
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +40,8 @@ pub enum Event {
     HttpError(String),
     AlpacaDisabled(String),
     Info(String),
+    Focusers([FocuserStatus; 2]),
+    FocuserError(String),
 }
 
 pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
@@ -44,6 +49,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
     let mut poll = interval(Duration::from_secs(1));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut exposing_until: Option<Instant> = None;
+    let mut focusers: [FocuserStatus; 2] = Default::default();
 
     loop {
         tokio::select! {
@@ -95,6 +101,19 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                     let mut status = c.poll_status().await;
                                     status.telescope_name.clear();
                                     let _ = evt.send(Event::Status(status));
+                                    focusers = c.connect_focusers().await;
+                                    let n = focusers.iter().filter(|f| f.present).count();
+                                    let _ = evt.send(Event::Focusers(focusers.clone()));
+                                    if n == 0 {
+                                        let _ = evt.send(Event::Info(
+                                            "Aucun focuser Alpaca n’a répondu (focuser/0 et /1)."
+                                                .into(),
+                                        ));
+                                    } else {
+                                        let _ = evt.send(Event::Info(format!(
+                                            "{n} focuser(s) Alpaca prêt(s)."
+                                        )));
+                                    }
                                     client = Some(c);
                                 }
                                 Err(err) => {
@@ -110,6 +129,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             c.disconnect_devices().await;
                         }
                         exposing_until = None;
+                        focusers = Default::default();
                         let _ = evt.send(Event::Disconnected);
                     }
                     Command::Goto { ra_hours, dec_deg } => {
@@ -170,6 +190,62 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                         let Some(c) = client.as_ref() else { continue; };
                         emit_preview(&evt, c.fetch_preview().await);
                     }
+                    Command::FocuserNudge { index, delta } => {
+                        let Some(c) = client.as_ref() else {
+                            let _ = evt.send(Event::FocuserError("Pas de connexion Alpaca.".into()));
+                            continue;
+                        };
+                        let Some(st) = focusers.get(index as usize).cloned() else { continue; };
+                        if !st.present {
+                            let _ = evt.send(Event::FocuserError(
+                                format!("Focuser {index} absent."),
+                            ));
+                            continue;
+                        }
+                        match c.focuser_nudge(index, delta, &st).await {
+                            Ok(target) => {
+                                let _ = evt.send(Event::Info(format!(
+                                    "Focuser {index} : déplacement vers {target}."
+                                )));
+                                focusers[index as usize] = c.poll_focuser(&st).await;
+                                let _ = evt.send(Event::Focusers(focusers.clone()));
+                            }
+                            Err(err) => emit_focuser_fail(&evt, err),
+                        }
+                    }
+                    Command::FocuserGoto { index, position } => {
+                        let Some(c) = client.as_ref() else {
+                            let _ = evt.send(Event::FocuserError("Pas de connexion Alpaca.".into()));
+                            continue;
+                        };
+                        match c.focuser_move(index, position).await {
+                            Ok(()) => {
+                                let _ = evt.send(Event::Info(format!(
+                                    "Focuser {index} : consigne {position}."
+                                )));
+                                if let Some(st) = focusers.get(index as usize).cloned() {
+                                    focusers[index as usize] = c.poll_focuser(&st).await;
+                                    let _ = evt.send(Event::Focusers(focusers.clone()));
+                                }
+                            }
+                            Err(err) => emit_focuser_fail(&evt, err),
+                        }
+                    }
+                    Command::FocuserHalt { index } => {
+                        let Some(c) = client.as_ref() else { continue; };
+                        match c.focuser_halt(index).await {
+                            Ok(()) => {
+                                let _ = evt.send(Event::Info(format!(
+                                    "Focuser {index} : arrêt."
+                                )));
+                                if let Some(st) = focusers.get(index as usize).cloned() {
+                                    focusers[index as usize] = c.poll_focuser(&st).await;
+                                    let _ = evt.send(Event::Focusers(focusers.clone()));
+                                }
+                            }
+                            Err(err) => emit_focuser_fail(&evt, err),
+                        }
+                    }
                 }
             }
             _ = poll.tick() => {
@@ -197,6 +273,14 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                     }
                 }
                 let _ = evt.send(Event::Status(status));
+                if focusers.iter().any(|f| f.present) {
+                    for i in 0..2 {
+                        if focusers[i].present {
+                            focusers[i] = c.poll_focuser(&focusers[i]).await;
+                        }
+                    }
+                    let _ = evt.send(Event::Focusers(focusers.clone()));
+                }
             }
         }
     }
@@ -257,6 +341,11 @@ fn emit_connect_fail(evt: &Sender<Event>, err: &AlpacaError) {
             let _ = evt.send(Event::HttpError(err.to_string()));
         }
     }
+}
+
+fn emit_focuser_fail(evt: &Sender<Event>, err: AlpacaError) {
+    warn!("Focuser : {err}");
+    let _ = evt.send(Event::FocuserError(err.to_string()));
 }
 
 fn emit_cmd_fail(evt: &Sender<Event>, err: AlpacaError) {
