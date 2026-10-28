@@ -50,6 +50,7 @@ impl AlpacaClient {
         self.txn.fetch_add(1, Ordering::Relaxed)
     }
 
+    #[allow(dead_code)]
     pub async fn configured_devices(&self) -> Result<Vec<ConfiguredDevice>, AlpacaError> {
         let v: AlpacaValue<Vec<ConfiguredDevice>> =
             self.get_json("/management/v1/configureddevices").await?;

@@ -22,7 +22,8 @@ pub const USE_THIS: &str = "Utiliser";
 
 pub const BANNER_EMPTY: &str =
     "Lancez une recherche sur le réseau, ou saisissez l’adresse IP du SeeStar puis Connecter.";
-pub const BANNER_SCANNING: &str = "Analyse du réseau local (UDP 32227 et sonde 10.0.0.1:32323)…";
+pub const BANNER_SCANNING: &str =
+    "Analyse du réseau local (UDP 32227, sonde 10.0.0.1:32323 et balayage IPv4 /24)…";
 pub const BANNER_NOT_FOUND: &str = "Aucun SeeStar trouvé. Vérifiez qu’il est allumé, sur le même Wi‑Fi, et que Alpaca est activé.";
 pub const BANNER_CONNECTING: &str = "Connexion Alpaca en cours…";
 pub const BANNER_CONNECTED: &str = "Connecté.";

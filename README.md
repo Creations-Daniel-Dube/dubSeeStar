@@ -39,13 +39,15 @@ cargo run
 4. **Quittez l’app officielle** (ou libérez le contrôle) pour éviter un conflit avec le PC.
 5. Dans dubSeeStar : **Rechercher sur le réseau**, ou saisissez l’IP puis **Connecter**.
 
-Le serveur Alpaca écoute le port **32323**. La découverte UDP (**32227**) est souvent peu fiable sur S30 Pro : l’IP manuelle et la sonde `10.0.0.1:32323` sont là pour ça.
+Le serveur Alpaca écoute le port **32323**. La découverte UDP (**32227**) est souvent silencieuse sur S30 Pro : **Rechercher sur le réseau** envoie aussi une sonde `10.0.0.1:32323` et un balayage HTTP des /24 IPv4 de ce PC (`/management/v1/configureddevices`). L’IP manuelle reste disponible.
+
+Sans fenêtre (diagnostic) : `cargo run -- --scan-once`
 
 Si le port 32323 refuse la connexion, l’application affiche un état **Alpaca désactivé** avec ces mêmes instructions.
 
 ## Fonctions de cette version
 
-- Découverte LAN : UDP 32227 + sonde `10.0.0.1:32323` + IP manuelle
+- Découverte LAN : UDP 32227 (toutes les interfaces IPv4) + sonde `10.0.0.1:32323` + balayage /24 + IP manuelle
 - Connexion `telescope/0` et `camera/0`
 - Pointage : `unpark` si besoin, `slewtocoordinatesasync`, `abortslew`
 - Pose : `startexposure` / `stopexposure`
@@ -61,7 +63,7 @@ La dernière IP / port / coordonnées sont mémorisés dans le dossier de config
 | État | Signification |
 |---|---|
 | Vide | Aucune recherche lancée ; IP manuelle disponible |
-| Analyse | Découverte UDP + sonde hotspot |
+| Analyse | UDP 32227 + sonde hotspot + balayage /24 |
 | Introuvable | Rien n’a répondu ; vérifiez Wi‑Fi, alimentation, Alpaca |
 | Connecté | `telescope/0` + `camera/0` OK |
 | Pointage | Slew en cours |

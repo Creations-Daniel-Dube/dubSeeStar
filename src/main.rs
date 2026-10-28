@@ -12,6 +12,12 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--scan-once") {
+        let extra = args.into_iter().find(|a| a != "--scan-once");
+        return scan_once(extra);
+    }
+
     let config = config::Config::load();
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let (evt_tx, evt_rx) = std::sync::mpsc::channel();
@@ -42,4 +48,35 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(move |cc| Ok(Box::new(app::SeeStarApp::new(cc, cmd_tx, evt_rx, config)))),
     )
+}
+
+/// Découverte réseau sans fenêtre — pour vérifier la recherche sans bloquer l’UI.
+fn scan_once(extra: Option<String>) -> eframe::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime tokio");
+    rt.block_on(async move {
+        let devices = alpaca::discover(extra.as_deref()).await;
+        if devices.is_empty() {
+            eprintln!("Aucun appareil Alpaca trouvé.");
+            std::process::exit(1);
+        }
+        for d in &devices {
+            let kinds: Vec<String> = d
+                .devices
+                .iter()
+                .map(|x| format!("{} {}", x.device_type, x.device_number))
+                .collect();
+            println!(
+                "{}\t{}:{}\t{}\t{}",
+                d.label,
+                d.ip,
+                d.port,
+                d.via,
+                kinds.join(", ")
+            );
+        }
+    });
+    Ok(())
 }

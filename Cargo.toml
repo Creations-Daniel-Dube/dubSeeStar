@@ -20,6 +20,7 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "5"
+if-addrs = "0.13"
 
 [profile.release]
 lto = "thin"
