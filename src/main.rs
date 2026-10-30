@@ -36,8 +36,8 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([900.0, 600.0])
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([1040.0, 640.0])
             .with_title(i18n::WINDOW_TITLE),
         centered: true,
         ..Default::default()

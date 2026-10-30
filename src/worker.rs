@@ -16,6 +16,7 @@ pub enum Command {
     Connect { ip: String, port: u16 },
     Disconnect,
     Goto { ra_hours: f64, dec_deg: f64 },
+    Jog { axis: i32, degrees: f64 },
     AbortSlew,
     StartExposure { duration_s: f64, light: bool },
     StopExposure,
@@ -56,8 +57,10 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
     let mut focusers: [FocuserStatus; 2] = Default::default();
     let mut cameras: [CameraStatus; 2] = Default::default();
     let mut camera_index: u8 = 0;
+    let mut jog: Option<AxisJog> = None;
 
     loop {
+        let jog_deadline = jog.as_ref().map(|j| j.until);
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break; };
@@ -144,6 +147,11 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                         }
                     }
                     Command::Disconnect => {
+                        if let Some(j) = jog.take() {
+                            if let Some(c) = client.as_ref() {
+                                let _ = c.move_axis(j.axis, 0.0).await;
+                            }
+                        }
                         if let Some(c) = client.take() {
                             c.disconnect_devices().await;
                         }
@@ -168,12 +176,42 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             Err(err) => emit_cmd_fail(&evt, err),
                         }
                     }
+                    Command::Jog { axis, degrees } => {
+                        let Some(c) = client.as_ref() else {
+                            let _ = evt.send(Event::HttpError("Pas de connexion Alpaca.".into()));
+                            continue;
+                        };
+                        if let Some(prev) = jog.take() {
+                            let _ = c.move_axis(prev.axis, 0.0).await;
+                        }
+                        match start_jog(c, axis, degrees, &evt).await {
+                            Ok(next) => {
+                                let axis_name = if axis == 0 { "azimut" } else { "altitude" };
+                                let _ = evt.send(Event::Slewing { active: true });
+                                let _ = evt.send(Event::Info(format!(
+                                    "Déplacement en {axis_name} de {degrees:+.2}°."
+                                )));
+                                jog = Some(next);
+                            }
+                            Err(err) => emit_cmd_fail(&evt, err),
+                        }
+                    }
                     Command::AbortSlew => {
                         let Some(c) = client.as_ref() else { continue; };
+                        let had_jog = if let Some(prev) = jog.take() {
+                            let _ = c.move_axis(prev.axis, 0.0).await;
+                            true
+                        } else {
+                            false
+                        };
                         match c.abort_slew().await {
                             Ok(()) => {
                                 let _ = evt.send(Event::Slewing { active: false });
                                 let _ = evt.send(Event::Info("Pointage interrompu.".into()));
+                            }
+                            Err(_) if had_jog => {
+                                let _ = evt.send(Event::Slewing { active: false });
+                                let _ = evt.send(Event::Info("Déplacement interrompu.".into()));
                             }
                             Err(err) => emit_cmd_fail(&evt, err),
                         }
@@ -326,8 +364,10 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
             }
             _ = poll.tick() => {
                 let Some(c) = client.as_ref() else { continue; };
-                let status = c.poll_status(camera_index).await;
-                if status.slewing == Some(false) {
+                let mut status = c.poll_status(camera_index).await;
+                if jog.is_some() {
+                    status.slewing = Some(true);
+                } else if status.slewing == Some(false) {
                     let _ = evt.send(Event::Slewing { active: false });
                 }
                 if let Some(cap) = &capture {
@@ -355,8 +395,31 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                     let _ = evt.send(Event::Focusers(focusers.clone()));
                 }
             }
+            _ = async {
+                match jog_deadline {
+                    Some(until) => tokio::time::sleep_until(until).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(prev) = jog.take() {
+                    if let Some(c) = client.as_ref() {
+                        if let Err(err) = c.move_axis(prev.axis, 0.0).await {
+                            let _ = c.move_axis(prev.axis, 0.0).await;
+                            emit_cmd_fail(&evt, err);
+                        } else {
+                            let _ = evt.send(Event::Slewing { active: false });
+                            let _ = evt.send(Event::Info("Déplacement terminé.".into()));
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+struct AxisJog {
+    axis: i32,
+    until: Instant,
 }
 
 struct Capture {
@@ -427,6 +490,49 @@ async fn do_goto(
         }
         Err(err) => Err(err),
     }
+}
+
+async fn start_jog(
+    c: &AlpacaClient,
+    axis: i32,
+    degrees: f64,
+    evt: &Sender<Event>,
+) -> Result<AxisJog, AlpacaError> {
+    let (rate, seconds) = jog_motion(degrees);
+    let parked = c.at_park().await.unwrap_or(false);
+    if parked {
+        let _ = evt.send(Event::Info(
+            "Télescope au parc : envoi du déverrouillage (unpark)…".into(),
+        ));
+        c.unpark().await?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    match c.move_axis(axis, rate).await {
+        Ok(()) => Ok(AxisJog {
+            axis,
+            until: Instant::now() + Duration::from_secs_f64(seconds),
+        }),
+        Err(AlpacaError::Device { code: 1032, .. }) => {
+            let _ = evt.send(Event::Info(
+                "Erreur 1032 : tentative de déverrouillage puis nouvel essai…".into(),
+            ));
+            c.unpark().await?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            c.move_axis(axis, rate).await?;
+            Ok(AxisJog {
+                axis,
+                until: Instant::now() + Duration::from_secs_f64(seconds),
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Taux signé (°/s) et durée (s) pour parcourir `degrees`. Plafond 2 °/s.
+fn jog_motion(degrees: f64) -> (f64, f64) {
+    let distance = degrees.abs();
+    let rate = (distance / 0.8).clamp(0.3, 2.0);
+    (rate.copysign(degrees), distance / rate)
 }
 
 fn emit_preview(evt: &Sender<Event>, result: Result<PreviewFrame, AlpacaError>) {

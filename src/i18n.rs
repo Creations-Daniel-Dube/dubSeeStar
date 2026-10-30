@@ -51,6 +51,14 @@ pub const RA_HINT: &str = "Heures décimales (0–24) ou h:m:s  —  ex. 5,591 o
 pub const DEC_HINT: &str = "Degrés décimaux (−90 à 90) ou d:m:s  —  ex. 22,02 ou 22:01:00";
 pub const GOTO: &str = "Pointer vers ces coordonnées";
 pub const ABORT_SLEW: &str = "Arrêter le pointage";
+pub const SECTION_ALTAZ: &str = "Déplacement";
+pub const ALTAZ_HINT: &str =
+    "Un clic déplace l’axe du pas indiqué, puis s’arrête. Azimut + va vers l’est, Plus haut monte.";
+pub const ALTAZ_STEP: &str = "Pas (°)";
+pub const ALT_UP: &str = "Plus haut";
+pub const ALT_DOWN: &str = "Plus bas";
+pub const AZ_MINUS: &str = "Azimut −";
+pub const AZ_PLUS: &str = "Azimut +";
 pub const UNPARK_HINT: &str = "Le télescope est au parc : un déverrouillage (unpark) sera envoyé avant le pointage. Si le bras ne se déploie pas, initialisez-le une fois dans l’app officielle.";
 
 pub const DURATION: &str = "Durée (s)";
@@ -91,6 +99,59 @@ pub const FOCUS_HINT: &str =
     "Réglage manuel. Après chaque pas, une pose courte met à jour l’aperçu (Alpaca n’offre pas de viseur temps réel).";
 pub const FOCUS_RELATIVE: &str = "Focuser relatif : chaque pas s’ajoute à la position courante.";
 pub const FOCUS_MAX: &str = "Course max";
+
+pub const PAGE_CONNECTION: &str = "Connexion";
+pub const PAGE_SETTINGS: &str = "Réglages";
+pub const PAGE_TRIALS: &str = "Essais";
+pub const PAGE_DEEP_SKY: &str = "Ciel profond";
+pub const PAGE_PLANETARY: &str = "Planétaire";
+pub const PAGE_OTHER: &str = "Autres";
+pub const NAV_SCREENS: &str = "Écrans";
+
+pub const COMING_SOON: &str = "Fonction à venir…";
+
+pub const DURATION_FROM_SETTINGS: &str =
+    "La durée se règle dans Réglages. Elle sert aux poses d’essai et à l’aperçu.";
+pub const DURATION_SETTINGS_HINT: &str =
+    "Utilisée par les poses d’essai et par l’aperçu après la mise au point.";
+pub const TRIALS_INTRO: &str =
+    "Optique, pointage, mise au point et pose d’essai : ces commandes parlent déjà au SeeStar.";
+
+pub const DEW_HEATER: &str = "Antibuée";
+pub const DEW_HEATER_HINT: &str =
+    "Chauffage du correcteur. La commande n’est pas encore envoyée au télescope.";
+pub const DEW_HEATER_ON: &str = "Activer l’antibuée";
+
+pub const SAVE_DIR: &str = "Images";
+pub const SAVE_DIR_FIELD: &str = "Dossier de sauvegarde";
+pub const SAVE_DIR_HINT: &str =
+    "Les poses ne sont pas encore écrites sur le disque. Le chemin est mémorisé pour la suite.";
+pub const SAVE_DIR_BROWSE: &str = "Choisir un dossier";
+
+pub const DEEP_SKY_INTRO: &str =
+    "Session de ciel profond : séries de poses courtes, mise au point automatique et filtre Dual-Band.";
+pub const DEEP_SKY_CAPTURE: &str = "Session";
+pub const DEEP_SKY_TOOLS: &str = "Outils";
+pub const AUTOFOCUS: &str = "Mise au point automatique";
+pub const DUAL_BAND: &str = "Filtre Dual-Band";
+pub const START_SESSION: &str = "Démarrer la session";
+pub const STOP_SESSION: &str = "Arrêter la session";
+pub const RECENTER: &str = "Recentrage";
+
+pub const PLANETARY_INTRO: &str = "Soleil et Lune, en poses courtes.";
+pub const SUN: &str = "Soleil";
+pub const MOON: &str = "Lune";
+pub const SUN_FILTER: &str =
+    "Le filtre solaire physique doit être en place avant toute pose vers le Soleil.";
+pub const START_SUN: &str = "Démarrer le Soleil";
+pub const STOP_SUN: &str = "Arrêter le Soleil";
+pub const START_MOON: &str = "Démarrer la Lune";
+pub const STOP_MOON: &str = "Arrêter la Lune";
+
+pub const OTHER_INTRO: &str = "Modes prévus, pas encore commandés.";
+pub const MOSAIC: &str = "Mosaïque";
+pub const LANDSCAPE: &str = "Paysage";
+pub const STAR_TRAIL: &str = "Filé d’étoiles";
 
 pub const CAMERA_0: &str = "Caméra 0 — téléobjectif";
 pub const CAMERA_1: &str = "Caméra 1 — grand-angle";

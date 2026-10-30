@@ -11,6 +11,11 @@ pub struct Config {
     pub last_exposure_s: f64,
     #[serde(default = "default_focus_step")]
     pub last_focus_step: i32,
+    /// Chemin saisi dans Réglages. Aucune image n’y est écrite pour l’instant.
+    #[serde(default)]
+    pub last_save_dir: String,
+    #[serde(default = "default_altaz_step")]
+    pub last_altaz_step: f64,
 }
 
 impl Default for Config {
@@ -22,8 +27,14 @@ impl Default for Config {
             last_dec: "0".into(),
             last_exposure_s: 2.0,
             last_focus_step: default_focus_step(),
+            last_save_dir: String::new(),
+            last_altaz_step: default_altaz_step(),
         }
     }
+}
+
+fn default_altaz_step() -> f64 {
+    0.5
 }
 
 fn default_focus_step() -> i32 {

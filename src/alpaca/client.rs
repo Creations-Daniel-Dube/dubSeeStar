@@ -306,6 +306,17 @@ impl AlpacaClient {
         self.put("telescope/0/abortslew", &[]).await
     }
 
+    pub async fn move_axis(&self, axis: i32, rate_deg_s: f64) -> Result<(), AlpacaError> {
+        self.put(
+            "telescope/0/moveaxis",
+            &[
+                ("Axis", axis.to_string()),
+                ("Rate", format!("{rate_deg_s:.4}")),
+            ],
+        )
+        .await
+    }
+
     pub async fn start_exposure(
         &self,
         camera: u8,

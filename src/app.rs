@@ -27,6 +27,38 @@ enum Banner {
     AlpacaDisabled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Connection,
+    Settings,
+    Trials,
+    DeepSky,
+    Planetary,
+    Other,
+}
+
+impl Page {
+    const ALL: [Page; 6] = [
+        Page::Connection,
+        Page::Settings,
+        Page::Trials,
+        Page::DeepSky,
+        Page::Planetary,
+        Page::Other,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Page::Connection => i18n::PAGE_CONNECTION,
+            Page::Settings => i18n::PAGE_SETTINGS,
+            Page::Trials => i18n::PAGE_TRIALS,
+            Page::DeepSky => i18n::PAGE_DEEP_SKY,
+            Page::Planetary => i18n::PAGE_PLANETARY,
+            Page::Other => i18n::PAGE_OTHER,
+        }
+    }
+}
+
 pub struct SeeStarApp {
     cmd: UnboundedSender<Command>,
     evt: Receiver<Event>,
@@ -57,8 +89,11 @@ pub struct SeeStarApp {
     cameras: [CameraStatus; 2],
     selected_optics: u8,
     focus_step: String,
+    altaz_step: String,
     focus_goto: String,
     focuser_error: String,
+    page: Page,
+    page_notice: String,
 }
 
 struct LogLine {
@@ -76,6 +111,7 @@ impl SeeStarApp {
     ) -> Self {
         apply_theme(&cc.egui_ctx);
         let focus_step = config.last_focus_step.to_string();
+        let altaz_step = format_duration(config.last_altaz_step);
         Self {
             cmd,
             evt,
@@ -106,8 +142,11 @@ impl SeeStarApp {
             cameras: Default::default(),
             selected_optics: 0,
             focus_step,
+            altaz_step,
             focus_goto: String::new(),
             focuser_error: String::new(),
+            page: Page::Connection,
+            page_notice: String::new(),
         }
     }
 
@@ -318,6 +357,9 @@ impl SeeStarApp {
         if let Ok(step) = self.focus_step.trim().parse::<i32>() {
             self.config.last_focus_step = step.clamp(1, 10_000);
         }
+        if let Ok(step) = config::parse_float_field(&self.altaz_step) {
+            self.config.last_altaz_step = step.clamp(0.05, 30.0);
+        }
         self.config.save();
         self.last_save = Instant::now();
     }
@@ -421,23 +463,20 @@ impl eframe::App for SeeStarApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading(RichText::new(i18n::APP_HEADING).color(Color32::WHITE));
+                    ui.heading(RichText::new(i18n::APP_HEADING).color(LABEL));
                     ui.label(
                         RichText::new(i18n::APP_SUBTITLE)
                             .italics()
-                            .color(Color32::from_rgb(200, 210, 230)),
+                            .color(CONTROL),
                     );
                 });
                 ui.add_space(4.0);
-                ui.label(RichText::new(banner_text(self.banner)).strong().color(Color32::WHITE));
+                ui.label(RichText::new(banner_text(self.banner)).strong().color(LABEL));
                 if !self.banner_detail.is_empty() {
-                    ui.label(RichText::new(&self.banner_detail).color(Color32::from_rgb(240, 230, 210)));
+                    ui.label(RichText::new(&self.banner_detail).color(LABEL));
                 }
                 if self.banner == Banner::AlpacaDisabled {
-                    ui.label(
-                        RichText::new(i18n::BANNER_ALPACA_OFF)
-                            .color(Color32::from_rgb(255, 230, 180)),
-                    );
+                    ui.label(RichText::new(i18n::BANNER_ALPACA_OFF).color(CONTROL));
                 }
             });
 
@@ -459,11 +498,7 @@ impl eframe::App for SeeStarApp {
                             ui.weak("Les messages de connexion, de pointage et d’erreur s’affichent ici.");
                         }
                         for line in &self.logs {
-                            let color = if line.warn {
-                                Color32::from_rgb(255, 170, 120)
-                            } else {
-                                Color32::from_rgb(190, 200, 210)
-                            };
+                            let color = if line.warn { CONTROL } else { LABEL };
                             ui.horizontal(|ui| {
                                 ui.weak(&line.time);
                                 ui.colored_label(color, &line.text);
@@ -472,23 +507,25 @@ impl eframe::App for SeeStarApp {
                     });
             });
 
+        egui::SidePanel::left("nav")
+            .resizable(false)
+            .exact_width(180.0)
+            .frame(
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .fill(EXTREME),
+            )
+            .show(ctx, |ui| {
+                self.ui_nav(ui);
+            });
+
         egui::SidePanel::left("controls")
             .resizable(true)
-            .default_width(360.0)
-            .min_width(300.0)
+            .default_width(380.0)
+            .min_width(320.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.ui_connection(ui);
-                    ui.separator();
-                    self.ui_status(ui);
-                    ui.separator();
-                    self.ui_optics(ui);
-                    ui.separator();
-                    self.ui_goto(ui);
-                    ui.separator();
-                    self.ui_focus(ui);
-                    ui.separator();
-                    self.ui_exposure(ui);
+                    self.ui_page(ui);
                 });
             });
 
@@ -509,7 +546,7 @@ impl eframe::App for SeeStarApp {
                 let draw = Vec2::new(size.x * scale, size.y * scale);
                 ui.image((tex.id(), draw));
             } else if !self.preview_caption.is_empty() {
-                ui.label(RichText::new(&self.preview_caption).color(Color32::from_rgb(230, 180, 120)));
+                ui.label(RichText::new(&self.preview_caption).color(CONTROL));
                 ui.add_space(8.0);
                 ui.weak(i18n::PREVIEW_UNAVAILABLE);
             } else {
@@ -521,6 +558,54 @@ impl eframe::App for SeeStarApp {
 }
 
 impl SeeStarApp {
+    fn ui_nav(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        ui.label(RichText::new(i18n::NAV_SCREENS).small().weak());
+        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let width = ui.available_width();
+        for page in Page::ALL {
+            let selected = self.page == page;
+            let clicked = ui
+                .add_sized(
+                    [width, 36.0],
+                    egui::Button::selectable(selected, page.label()),
+                )
+                .clicked();
+            if clicked && self.page != page {
+                self.page = page;
+                self.page_notice.clear();
+            }
+        }
+    }
+
+    fn ui_page(&mut self, ui: &mut Ui) {
+        match self.page {
+            Page::Connection => {
+                self.ui_connection(ui);
+                ui.separator();
+                self.ui_status(ui);
+            }
+            Page::Settings => self.ui_settings(ui),
+            Page::Trials => {
+                ui.weak(i18n::TRIALS_INTRO);
+                ui.add_space(6.0);
+                self.ui_optics(ui);
+                ui.separator();
+                self.ui_goto(ui);
+                ui.separator();
+                self.ui_altaz(ui);
+                ui.separator();
+                self.ui_focus(ui);
+                ui.separator();
+                self.ui_exposure(ui);
+            }
+            Page::DeepSky => self.ui_deep_sky(ui),
+            Page::Planetary => self.ui_planetary(ui),
+            Page::Other => self.ui_other(ui),
+        }
+    }
+
     fn ui_connection(&mut self, ui: &mut Ui) {
         ui.heading(i18n::SECTION_CONNECTION);
         ui.horizontal(|ui| {
@@ -703,13 +788,136 @@ impl SeeStarApp {
         }
     }
 
+    fn ui_settings(&mut self, ui: &mut Ui) {
+        ui.heading(i18n::PAGE_SETTINGS);
+        ui.label(i18n::DURATION);
+        ui.add(egui::TextEdit::singleline(&mut self.duration_s).desired_width(80.0));
+        ui.weak(i18n::DURATION_SETTINGS_HINT);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.heading(i18n::DEW_HEATER);
+        ui.weak(i18n::DEW_HEATER_HINT);
+        if ui.button(i18n::DEW_HEATER_ON).clicked() {
+            self.coming_soon(i18n::DEW_HEATER_ON);
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.heading(i18n::SAVE_DIR);
+        ui.label(i18n::SAVE_DIR_FIELD);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.config.last_save_dir)
+                .desired_width(ui.available_width().min(320.0)),
+        );
+        ui.weak(i18n::SAVE_DIR_HINT);
+        if ui.button(i18n::SAVE_DIR_BROWSE).clicked() {
+            self.coming_soon(i18n::SAVE_DIR_BROWSE);
+        }
+        self.show_notice(ui);
+    }
+
+    fn ui_deep_sky(&mut self, ui: &mut Ui) {
+        ui.heading(i18n::PAGE_DEEP_SKY);
+        ui.weak(i18n::DEEP_SKY_INTRO);
+        ui.add_space(8.0);
+        ui.label(RichText::new(i18n::DEEP_SKY_CAPTURE).strong());
+        ui.horizontal(|ui| {
+            if ui.button(i18n::START_SESSION).clicked() {
+                self.coming_soon(i18n::START_SESSION);
+            }
+            if ui.button(i18n::STOP_SESSION).clicked() {
+                self.coming_soon(i18n::STOP_SESSION);
+            }
+        });
+        if ui.button(i18n::RECENTER).clicked() {
+            self.coming_soon(i18n::RECENTER);
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new(i18n::DEEP_SKY_TOOLS).strong());
+        if ui.button(i18n::AUTOFOCUS).clicked() {
+            self.coming_soon(i18n::AUTOFOCUS);
+        }
+        if ui.button(i18n::DUAL_BAND).clicked() {
+            self.coming_soon(i18n::DUAL_BAND);
+        }
+        self.show_notice(ui);
+    }
+
+    fn ui_planetary(&mut self, ui: &mut Ui) {
+        ui.heading(i18n::PAGE_PLANETARY);
+        ui.weak(i18n::PLANETARY_INTRO);
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading(i18n::SUN);
+            ui.label(RichText::new(i18n::SUN_FILTER).color(CONTROL));
+            ui.horizontal(|ui| {
+                if ui.button(i18n::START_SUN).clicked() {
+                    self.coming_soon(i18n::START_SUN);
+                }
+                if ui.button(i18n::STOP_SUN).clicked() {
+                    self.coming_soon(i18n::STOP_SUN);
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading(i18n::MOON);
+            ui.horizontal(|ui| {
+                if ui.button(i18n::START_MOON).clicked() {
+                    self.coming_soon(i18n::START_MOON);
+                }
+                if ui.button(i18n::STOP_MOON).clicked() {
+                    self.coming_soon(i18n::STOP_MOON);
+                }
+            });
+        });
+        self.show_notice(ui);
+    }
+
+    fn ui_other(&mut self, ui: &mut Ui) {
+        ui.heading(i18n::PAGE_OTHER);
+        ui.weak(i18n::OTHER_INTRO);
+        ui.add_space(8.0);
+        if ui.button(i18n::MOSAIC).clicked() {
+            self.coming_soon(i18n::MOSAIC);
+        }
+        if ui.button(i18n::LANDSCAPE).clicked() {
+            self.coming_soon(i18n::LANDSCAPE);
+        }
+        if ui.button(i18n::STAR_TRAIL).clicked() {
+            self.coming_soon(i18n::STAR_TRAIL);
+        }
+        self.show_notice(ui);
+    }
+
+    fn coming_soon(&mut self, name: &str) {
+        let msg = format!("{name} : {}", i18n::COMING_SOON);
+        self.page_notice = msg.clone();
+        self.log(msg, false);
+    }
+
+    fn show_notice(&self, ui: &mut Ui) {
+        if self.page_notice.is_empty() {
+            return;
+        }
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(&self.page_notice)
+                .strong()
+                .color(LABEL),
+        );
+    }
+
     fn ui_exposure(&mut self, ui: &mut Ui) {
         ui.heading(i18n::SECTION_EXPOSURE);
-        ui.horizontal(|ui| {
-            ui.label(i18n::DURATION);
-            ui.add(egui::TextEdit::singleline(&mut self.duration_s).desired_width(80.0));
-            ui.checkbox(&mut self.light, i18n::LIGHT_FRAME);
-        });
+        let shown = if self.duration_s.trim().is_empty() {
+            i18n::UNKNOWN.to_string()
+        } else {
+            format!("{} s", self.duration_s.trim())
+        };
+        kv(ui, i18n::DURATION, shown);
+        ui.weak(i18n::DURATION_FROM_SETTINGS);
+        ui.checkbox(&mut self.light, i18n::LIGHT_FRAME);
         ui.horizontal(|ui| {
             ui.add_enabled_ui(self.connected && !self.exposing, |ui| {
                 if ui.button(i18n::START_EXPOSURE).clicked() {
@@ -730,6 +938,82 @@ impl SeeStarApp {
         });
     }
 
+    fn ui_altaz(&mut self, ui: &mut Ui) {
+        ui.heading(i18n::SECTION_ALTAZ);
+        ui.weak(i18n::ALTAZ_HINT);
+        ui.horizontal(|ui| {
+            ui.label(i18n::ALTAZ_STEP);
+            ui.add(egui::TextEdit::singleline(&mut self.altaz_step).desired_width(70.0));
+        });
+        let enabled = self.connected && !self.slewing;
+        ui.add_space(4.0);
+        ui.vertical_centered(|ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                if ui
+                    .add_sized([148.0, 32.0], egui::Button::new(i18n::ALT_UP))
+                    .clicked()
+                {
+                    self.on_altaz(0.0, 1.0);
+                }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(248.0, 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .add_sized([120.0, 32.0], egui::Button::new(i18n::AZ_MINUS))
+                            .clicked()
+                        {
+                            self.on_altaz(-1.0, 0.0);
+                        }
+                        if ui
+                            .add_sized([120.0, 32.0], egui::Button::new(i18n::AZ_PLUS))
+                            .clicked()
+                        {
+                            self.on_altaz(1.0, 0.0);
+                        }
+                    },
+                );
+                if ui
+                    .add_sized([148.0, 32.0], egui::Button::new(i18n::ALT_DOWN))
+                    .clicked()
+                {
+                    self.on_altaz(0.0, -1.0);
+                }
+            });
+        });
+    }
+
+    fn on_altaz(&mut self, az_sign: f64, alt_sign: f64) {
+        let step = match config::parse_float_field(&self.altaz_step) {
+            Ok(v) if (0.05..=30.0).contains(&v) => v,
+            Ok(_) => {
+                self.log("Le pas doit être entre 0,05° et 30°.", true);
+                return;
+            }
+            Err(err) => {
+                self.log(err, true);
+                return;
+            }
+        };
+        let (Some(alt), Some(az)) = (self.status.altitude, self.status.azimuth) else {
+            self.log("Altitude ou azimut encore inconnus.", true);
+            return;
+        };
+        let Some((altitude, azimuth)) = target_altaz(alt, az, alt_sign * step, az_sign * step)
+        else {
+            self.log("Altitude déjà en butée.", true);
+            return;
+        };
+        self.persist();
+        let axis = if alt_sign.abs() > 1e-9 { 1 } else { 0 };
+        let degrees = if axis == 1 {
+            altitude - alt
+        } else {
+            signed_az_delta(az, azimuth)
+        };
+        self.send(Command::Jog { axis, degrees });
+    }
+
     fn ui_focus(&mut self, ui: &mut Ui) {
         ui.heading(i18n::SECTION_FOCUS);
         ui.weak(i18n::FOCUS_HINT);
@@ -744,18 +1028,16 @@ impl SeeStarApp {
             .map(|f| f.index)
             .collect();
         if present.is_empty() {
-            ui.label(RichText::new(i18n::FOCUS_MISSING).color(Color32::from_rgb(230, 180, 120)));
+            ui.label(RichText::new(i18n::FOCUS_MISSING).color(CONTROL));
             if let Some(err) = self
                 .focusers
                 .iter()
                 .find_map(|f| f.error.as_ref())
             {
-                ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 170, 120)));
+                ui.label(RichText::new(err).small().color(CONTROL));
             }
             if !self.focuser_error.is_empty() {
-                ui.label(
-                    RichText::new(&self.focuser_error).color(Color32::from_rgb(255, 170, 120)),
-                );
+                ui.label(RichText::new(&self.focuser_error).color(CONTROL));
             }
             return;
         }
@@ -767,7 +1049,7 @@ impl SeeStarApp {
             i18n::FOCUS_1
         });
         if !st.present {
-            ui.label(RichText::new(i18n::FOCUS_MISSING).color(Color32::from_rgb(230, 180, 120)));
+            ui.label(RichText::new(i18n::FOCUS_MISSING).color(CONTROL));
             return;
         }
         if !st.name.trim().is_empty() {
@@ -785,7 +1067,7 @@ impl SeeStarApp {
         }
         let moving = st.is_moving == Some(true);
         ui.label(if moving {
-            RichText::new(i18n::FOCUS_MOVING).color(Color32::from_rgb(255, 210, 120))
+            RichText::new(i18n::FOCUS_MOVING).color(LABEL)
         } else {
             RichText::new(i18n::FOCUS_IDLE).weak()
         });
@@ -826,7 +1108,7 @@ impl SeeStarApp {
             });
         }
         if !self.focuser_error.is_empty() {
-            ui.label(RichText::new(&self.focuser_error).color(Color32::from_rgb(255, 170, 120)));
+            ui.label(RichText::new(&self.focuser_error).color(CONTROL));
         }
     }
 
@@ -867,14 +1149,30 @@ impl SeeStarApp {
     }
 }
 
+const BG: Color32 = Color32::from_rgb(0x16, 0x05, 0x05);
+const EXTREME: Color32 = Color32::from_rgb(0x0e, 0x03, 0x03);
+const CARD: Color32 = Color32::from_rgb(0x3d, 0x12, 0x10);
+const LABEL: Color32 = Color32::from_rgb(0xff, 0xe1, 0x4d);
+const CONTROL: Color32 = Color32::from_rgb(0xff, 0x93, 0x20);
+
 fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(18, 20, 28);
-    visuals.window_fill = Color32::from_rgb(18, 20, 28);
-    visuals.extreme_bg_color = Color32::from_rgb(12, 14, 20);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 42, 58);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 64, 92);
-    visuals.selection.bg_fill = Color32::from_rgb(40, 90, 120);
+    visuals.window_fill = BG;
+    visuals.panel_fill = BG;
+    visuals.extreme_bg_color = EXTREME;
+    visuals.faint_bg_color = CARD;
+    visuals.widgets.noninteractive.bg_fill = CARD;
+    visuals.widgets.noninteractive.fg_stroke.color = LABEL;
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x62, 0x20, 0x18);
+    visuals.widgets.inactive.fg_stroke.color = CONTROL;
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x7a, 0x28, 0x20);
+    visuals.widgets.hovered.fg_stroke.color = CONTROL;
+    visuals.widgets.active.bg_fill = Color32::from_rgb(0x4a, 0x14, 0x14);
+    visuals.widgets.active.fg_stroke.color = CONTROL;
+    visuals.widgets.open.bg_fill = Color32::from_rgb(0x62, 0x20, 0x18);
+    visuals.widgets.open.fg_stroke.color = CONTROL;
+    visuals.selection.bg_fill = Color32::from_rgb(0xc4, 0x3a, 0x18);
+    visuals.selection.stroke.color = CONTROL;
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
@@ -884,14 +1182,14 @@ fn apply_theme(ctx: &egui::Context) {
 
 fn banner_bg(banner: Banner) -> Color32 {
     match banner {
-        Banner::Empty => Color32::from_rgb(28, 34, 48),
-        Banner::Scanning | Banner::Connecting => Color32::from_rgb(24, 52, 88),
-        Banner::NotFound => Color32::from_rgb(92, 56, 20),
-        Banner::Connected => Color32::from_rgb(20, 72, 48),
-        Banner::Slewing => Color32::from_rgb(88, 68, 16),
-        Banner::Exposing => Color32::from_rgb(16, 72, 88),
-        Banner::HttpError => Color32::from_rgb(96, 28, 28),
-        Banner::AlpacaDisabled => Color32::from_rgb(110, 48, 16),
+        Banner::Empty => CARD,
+        Banner::Scanning | Banner::Connecting => Color32::from_rgb(0x62, 0x20, 0x18),
+        Banner::NotFound => Color32::from_rgb(0x6a, 0x18, 0x12),
+        Banner::Connected => Color32::from_rgb(0x5c, 0x28, 0x10),
+        Banner::Slewing => Color32::from_rgb(0x7a, 0x3a, 0x14),
+        Banner::Exposing => Color32::from_rgb(0x8e, 0x32, 0x24),
+        Banner::HttpError => Color32::from_rgb(0x8a, 0x14, 0x12),
+        Banner::AlpacaDisabled => Color32::from_rgb(0x6a, 0x22, 0x0c),
     }
 }
 
@@ -940,6 +1238,27 @@ fn format_duration(v: f64) -> String {
     }
 }
 
+/// Cible Alt-Az. `None` si l’altitude est déjà en butée dans le sens demandé.
+fn target_altaz(alt: f64, az: f64, d_alt: f64, d_az: f64) -> Option<(f64, f64)> {
+    let altitude = (alt + d_alt).clamp(0.0, 90.0);
+    if d_alt.abs() > 1e-9 && (altitude - alt).abs() < 1e-6 {
+        return None;
+    }
+    let azimuth = (az + d_az).rem_euclid(360.0);
+    Some((altitude, azimuth))
+}
+
+fn signed_az_delta(from: f64, to: f64) -> f64 {
+    let mut d = to - from;
+    if d > 180.0 {
+        d -= 360.0;
+    }
+    if d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
 fn chrono_lite() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -949,4 +1268,26 @@ fn chrono_lite() -> String {
     let m = (secs / 60) % 60;
     let s = secs % 60;
     format!("{h:02}:{m:02}:{s:02} UTC")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_altaz;
+
+    #[test]
+    fn altaz_step_wraps_azimuth_and_stops_at_altitude_limits() {
+        let (alt, az) = target_altaz(40.0, 359.0, 0.0, 2.0).unwrap();
+        assert!((alt - 40.0).abs() < 1e-9);
+        assert!((az - 1.0).abs() < 1e-9);
+        let (alt, az) = target_altaz(40.0, 1.0, 0.0, -2.0).unwrap();
+        assert!((alt - 40.0).abs() < 1e-9);
+        assert!((az - 359.0).abs() < 1e-9);
+        let (alt, az) = target_altaz(89.0, 10.0, 2.0, 0.0).unwrap();
+        assert!((alt - 90.0).abs() < 1e-9);
+        assert!((az - 10.0).abs() < 1e-9);
+        assert!(target_altaz(90.0, 10.0, 1.0, 0.0).is_none());
+        assert!(target_altaz(0.0, 10.0, -1.0, 0.0).is_none());
+        assert!((super::signed_az_delta(359.0, 1.0) - 2.0).abs() < 1e-9);
+        assert!((super::signed_az_delta(1.0, 359.0) + 2.0).abs() < 1e-9);
+    }
 }
