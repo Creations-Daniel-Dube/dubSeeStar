@@ -16,6 +16,12 @@ pub struct Config {
     pub last_save_dir: String,
     #[serde(default = "default_altaz_step")]
     pub last_altaz_step: f64,
+    /// Pose photo de jour du mode Paysage, en secondes.
+    #[serde(default = "default_landscape_photo")]
+    pub landscape_photo_s: f64,
+    /// Pose d’une image de la vidéo de jour, en secondes.
+    #[serde(default = "default_landscape_video")]
+    pub landscape_video_s: f64,
 }
 
 impl Default for Config {
@@ -29,6 +35,8 @@ impl Default for Config {
             last_focus_step: default_focus_step(),
             last_save_dir: String::new(),
             last_altaz_step: default_altaz_step(),
+            landscape_photo_s: default_landscape_photo(),
+            landscape_video_s: default_landscape_video(),
         }
     }
 }
@@ -39,6 +47,71 @@ fn default_altaz_step() -> f64 {
 
 fn default_focus_step() -> i32 {
     200
+}
+
+fn default_landscape_photo() -> f64 {
+    1.0 / 125.0
+}
+
+fn default_landscape_video() -> f64 {
+    1.0 / 30.0
+}
+
+/// Accepte `1/125`, `8 ms`, `0,25` ou `1 s`.
+pub fn parse_exposure_seconds(s: &str) -> Result<f64, String> {
+    let mut t = s.trim().to_ascii_lowercase().replace(',', ".");
+    if t.is_empty() {
+        return Err("Temps de pose manquant.".into());
+    }
+    if let Some(ms) = t.strip_suffix("ms") {
+        let v: f64 = ms
+            .trim()
+            .parse()
+            .map_err(|_| "Millisecondes invalides.".to_string())?;
+        return Ok(v / 1000.0);
+    }
+    if let Some(sec) = t.strip_suffix("sec") {
+        t = sec.trim().to_string();
+    } else if let Some(sec) = t.strip_suffix('s') {
+        t = sec.trim().to_string();
+    }
+    if let Some((a, b)) = t.split_once('/') {
+        let num: f64 = a
+            .trim()
+            .parse()
+            .map_err(|_| "Fraction invalide.".to_string())?;
+        let den: f64 = b
+            .trim()
+            .parse()
+            .map_err(|_| "Fraction invalide.".to_string())?;
+        if den == 0.0 {
+            return Err("Division par zéro.".into());
+        }
+        return Ok(num / den);
+    }
+    t.parse()
+        .map_err(|_| "Temps de pose invalide (1/125, 8 ms ou 0,25).".to_string())
+}
+
+/// Affichage court : `8 ms`, `16,7 ms`, `0,25 s`, `2 s`.
+pub fn format_exposure(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "—".into();
+    }
+    if seconds < 0.1 {
+        let ms = seconds * 1000.0;
+        if (ms - ms.round()).abs() < 0.05 {
+            format!("{} ms", ms.round() as i64)
+        } else {
+            format!("{ms:.1} ms").replace('.', ",")
+        }
+    } else {
+        let mut text = format!("{seconds:.3}");
+        while text.contains('.') && (text.ends_with('0') || text.ends_with('.')) {
+            text.pop();
+        }
+        format!("{} s", text.replace('.', ","))
+    }
 }
 
 impl Config {
@@ -205,5 +278,18 @@ mod tests {
         assert!((parse_float_field("5,5").unwrap() - 5.5).abs() < 1e-9);
         assert!((parse_float_field("5:30:00").unwrap() - 5.5).abs() < 1e-9);
         assert!((parse_float_field("-10:30").unwrap() + 10.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exposure_accepts_fraction_milliseconds_and_seconds() {
+        assert!((parse_exposure_seconds("1/125").unwrap() - 0.008).abs() < 1e-9);
+        assert!((parse_exposure_seconds("8 ms").unwrap() - 0.008).abs() < 1e-9);
+        assert!((parse_exposure_seconds("0,25").unwrap() - 0.25).abs() < 1e-9);
+        assert!((parse_exposure_seconds("1 s").unwrap() - 1.0).abs() < 1e-9);
+        assert!((parse_exposure_seconds("1/30").unwrap() - 1.0 / 30.0).abs() < 1e-12);
+        assert_eq!(format_exposure(0.008), "8 ms");
+        assert_eq!(format_exposure(1.0 / 60.0), "16,7 ms");
+        assert_eq!(format_exposure(0.25), "0,25 s");
+        assert_eq!(format_exposure(2.0), "2 s");
     }
 }

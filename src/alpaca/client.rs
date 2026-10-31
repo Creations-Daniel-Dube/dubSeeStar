@@ -1,11 +1,12 @@
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use tracing::debug;
 
-use super::preview::{decode_preview, PreviewFrame};
+use super::preview::{decode_preview, BayerPhase, PreviewFrame};
 use super::types::{
     check, clamp_focus_target, effective_focus_position, AlpacaError, AlpacaValue, AlpacaVoid,
     CameraStatus, ConfiguredDevice, FocuserStatus, ServerDescription, TelescopeStatus,
@@ -15,12 +16,19 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(25);
 
+#[derive(Clone, Copy)]
+struct BayerCache {
+    ready: bool,
+    phase: Option<BayerPhase>,
+}
+
 pub struct AlpacaClient {
     http: reqwest::Client,
     image_http: reqwest::Client,
     base: String,
     client_id: u32,
     txn: AtomicU32,
+    bayer_cache: Mutex<[BayerCache; 2]>,
 }
 
 impl AlpacaClient {
@@ -43,6 +51,16 @@ impl AlpacaClient {
             base: format!("http://{ip}:{port}"),
             client_id: 7,
             txn: AtomicU32::new(1),
+            bayer_cache: Mutex::new([
+                BayerCache {
+                    ready: false,
+                    phase: None,
+                },
+                BayerCache {
+                    ready: false,
+                    phase: None,
+                },
+            ]),
         })
     }
 
@@ -376,7 +394,39 @@ impl AlpacaClient {
             }
         }
         let bytes = resp.bytes().await.map_err(map_reqwest)?;
-        decode_preview(&bytes, ct.as_deref())
+        let bayer = self.cached_bayer(cam).await;
+        decode_preview(&bytes, ct.as_deref(), bayer)
+    }
+
+    async fn cached_bayer(&self, cam: u8) -> Option<BayerPhase> {
+        let idx = cam.min(1) as usize;
+        if let Ok(guard) = self.bayer_cache.lock() {
+            if guard[idx].ready {
+                return guard[idx].phase;
+            }
+        }
+        let phase = match self.get_i32(&camera_path(cam, "sensortype")).await {
+            Ok(2) => {
+                let offset_x = self
+                    .get_i32(&camera_path(cam, "bayeroffsetx"))
+                    .await
+                    .unwrap_or(0);
+                let offset_y = self
+                    .get_i32(&camera_path(cam, "bayeroffsety"))
+                    .await
+                    .unwrap_or(0);
+                Some(BayerPhase { offset_x, offset_y })
+            }
+            Ok(_) => None,
+            Err(_) => return None,
+        };
+        if let Ok(mut guard) = self.bayer_cache.lock() {
+            guard[idx] = BayerCache {
+                ready: true,
+                phase,
+            };
+        }
+        phase
     }
 
     async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, AlpacaError> {

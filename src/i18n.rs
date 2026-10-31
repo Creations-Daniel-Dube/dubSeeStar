@@ -111,9 +111,11 @@ pub const NAV_SCREENS: &str = "Écrans";
 pub const COMING_SOON: &str = "Fonction à venir…";
 
 pub const DURATION_FROM_SETTINGS: &str =
-    "La durée se règle dans Réglages. Elle sert aux poses d’essai et à l’aperçu.";
+    "La même durée est mémorisée dans Réglages. Entre 1 ms et 30 s.";
 pub const DURATION_SETTINGS_HINT: &str =
-    "Utilisée par les poses d’essai et par l’aperçu après la mise au point.";
+    "Poses d’essai et aperçu après la mise au point. 1/1000, 8 ms ou 0,25 — entre 1 ms et 30 s.";
+pub const AUTOFOCUS_HINT: &str =
+    "Sept poses autour de la position courante, avec le pas affiché. Chaque essai dure au plus 1 s.";
 pub const TRIALS_INTRO: &str =
     "Optique, pointage, mise au point et pose d’essai : ces commandes parlent déjà au SeeStar.";
 
@@ -148,10 +150,30 @@ pub const STOP_SUN: &str = "Arrêter le Soleil";
 pub const START_MOON: &str = "Démarrer la Lune";
 pub const STOP_MOON: &str = "Arrêter la Lune";
 
-pub const OTHER_INTRO: &str = "Modes prévus, pas encore commandés.";
+pub const OTHER_INTRO: &str = "Mosaïque et filé d’étoiles restent à venir.";
 pub const MOSAIC: &str = "Mosaïque";
 pub const LANDSCAPE: &str = "Paysage";
 pub const STAR_TRAIL: &str = "Filé d’étoiles";
+pub const LANDSCAPE_INTRO: &str =
+    "Photo et vidéo de jour : poses courtes pour ne pas saturer le capteur. Le grand-angle est choisi s’il répond, et le suivi des étoiles est coupé.";
+pub const LANDSCAPE_EXPOSURE: &str = "Temps de pose (jour)";
+pub const LANDSCAPE_PHOTO: &str = "Photo";
+pub const LANDSCAPE_VIDEO: &str = "Vidéo";
+pub const LANDSCAPE_PHOTO_HINT: &str = "Une pose, puis l’aperçu.";
+pub const LANDSCAPE_VIDEO_HINT: &str =
+    "Enchaîne des poses courtes et rafraîchit l’aperçu jusqu’à l’arrêt. Aucun fichier vidéo n’est enregistré.";
+pub const LANDSCAPE_EXPOSURE_HINT: &str =
+    "Fraction (1/125), millisecondes (8 ms) ou secondes (0,25). Entre 1 ms et 2 s.";
+pub const LANDSCAPE_RANGE: &str = "Temps de pose de jour : entre 1 ms et 2 s.";
+pub const LANDSCAPE_APPLIED: &str = "Pose retenue";
+pub const LANDSCAPE_TAKE_PHOTO: &str = "Prendre la photo";
+pub const LANDSCAPE_START_VIDEO: &str = "Démarrer la vidéo";
+pub const LANDSCAPE_STOP_VIDEO: &str = "Arrêter la vidéo";
+pub const LANDSCAPE_VIDEO_LIVE: &str = "Vidéo en cours — l’aperçu se rafraîchit.";
+pub const LANDSCAPE_FOV: &str = "Champ de vision";
+pub const LANDSCAPE_FOV_HINT: &str =
+    "Un clic déplace le bras du pas indiqué, puis s’arrête, pour cadrer le paysage.";
+pub const LANDSCAPE_SHUTTER: &str = "Prise";
 
 pub const CAMERA_0: &str = "Caméra 0 — téléobjectif";
 pub const CAMERA_1: &str = "Caméra 1 — grand-angle";

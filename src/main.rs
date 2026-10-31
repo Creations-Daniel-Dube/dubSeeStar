@@ -38,7 +38,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([1040.0, 640.0])
-            .with_title(i18n::WINDOW_TITLE),
+            .with_title(i18n::WINDOW_TITLE)
+            .with_icon(load_icon()),
         centered: true,
         ..Default::default()
     };
@@ -48,6 +49,11 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(move |cc| Ok(Box::new(app::SeeStarApp::new(cc, cmd_tx, evt_rx, config)))),
     )
+}
+
+fn load_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../images/dubSeeStar.png"))
+        .expect("icône PNG de l'application")
 }
 
 /// Découverte réseau sans fenêtre — pour vérifier la recherche sans bloquer l’UI.

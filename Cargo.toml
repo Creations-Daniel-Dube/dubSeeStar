@@ -1,6 +1,6 @@
 [package]
 name = "dub-seestar"
-version = "0.5.0"
+version = "0.5.112"
 edition = "2021"
 rust-version = "1.80"
 description = "Client bureau ASCOM Alpaca pour ZWO SeeStar (S30 Pro), Windows et Ubuntu"
@@ -21,6 +21,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "5"
 if-addrs = "0.13"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 lto = "thin"

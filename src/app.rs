@@ -7,8 +7,8 @@ use eframe::egui::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::alpaca::{
-    camera_state_label, paired_channel, CameraStatus, DiscoveredDevice, FocuserStatus,
-    TelescopeStatus,
+    camera_state_label, effective_focus_position, paired_channel, CameraStatus, DiscoveredDevice,
+    FocuserStatus, TelescopeStatus,
 };
 use crate::config::{self, Config};
 use crate::i18n;
@@ -34,16 +34,18 @@ enum Page {
     Trials,
     DeepSky,
     Planetary,
+    Landscape,
     Other,
 }
 
 impl Page {
-    const ALL: [Page; 6] = [
+    const ALL: [Page; 7] = [
         Page::Connection,
         Page::Settings,
         Page::Trials,
         Page::DeepSky,
         Page::Planetary,
+        Page::Landscape,
         Page::Other,
     ];
 
@@ -54,9 +56,16 @@ impl Page {
             Page::Trials => i18n::PAGE_TRIALS,
             Page::DeepSky => i18n::PAGE_DEEP_SKY,
             Page::Planetary => i18n::PAGE_PLANETARY,
+            Page::Landscape => i18n::LANDSCAPE,
             Page::Other => i18n::PAGE_OTHER,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LandscapeKind {
+    Photo,
+    Video,
 }
 
 pub struct SeeStarApp {
@@ -94,6 +103,12 @@ pub struct SeeStarApp {
     focuser_error: String,
     page: Page,
     page_notice: String,
+    landscape_kind: LandscapeKind,
+    landscape_photo_s: String,
+    landscape_video_s: String,
+    landscape_video: bool,
+    landscape_video_arm: bool,
+    autofocusing: bool,
 }
 
 struct LogLine {
@@ -112,14 +127,16 @@ impl SeeStarApp {
         apply_theme(&cc.egui_ctx);
         let focus_step = config.last_focus_step.to_string();
         let altaz_step = format_duration(config.last_altaz_step);
-        Self {
+        let landscape_photo_s = exposure_field(config.landscape_photo_s, PHOTO_STOPS);
+        let landscape_video_s = exposure_field(config.landscape_video_s, VIDEO_STOPS);
+        let app = Self {
             cmd,
             evt,
             ip: config.last_ip.clone(),
             port: config.last_port.to_string(),
             ra_input: config.last_ra.clone(),
             dec_input: config.last_dec.clone(),
-            duration_s: format_duration(config.last_exposure_s),
+            duration_s: exposure_field(config.last_exposure_s, TRIAL_STOPS),
             light: true,
             config,
             banner: Banner::Empty,
@@ -147,7 +164,18 @@ impl SeeStarApp {
             focuser_error: String::new(),
             page: Page::Connection,
             page_notice: String::new(),
-        }
+            landscape_kind: LandscapeKind::Photo,
+            landscape_photo_s,
+            landscape_video_s,
+            landscape_video: false,
+            autofocusing: false,
+            landscape_video_arm: false,
+        };
+        let duration = app.config.last_exposure_s.clamp(0.001, 30.0);
+        app.send(Command::SetPreviewDuration {
+            duration_s: duration,
+        });
+        app
     }
 
     fn send(&self, cmd: Command) {
@@ -222,15 +250,22 @@ impl SeeStarApp {
                         false,
                     );
                     self.persist();
+                    if self.on_landscape() {
+                        self.send(Command::SetTracking { on: false });
+                        self.arm_landscape_duration();
+                    }
                 }
                 Event::Disconnected => {
                     self.connected = false;
                     self.slewing = false;
                     self.exposing = false;
+                    self.autofocusing = false;
                     self.status = TelescopeStatus::default();
                     self.focusers = Default::default();
                     self.cameras = Default::default();
                     self.selected_optics = 0;
+                    self.landscape_video = false;
+                    self.landscape_video_arm = false;
                     self.preview = None;
                     self.preview_caption.clear();
                     self.focuser_error.clear();
@@ -260,7 +295,9 @@ impl SeeStarApp {
                             format!("ImageBytes Alpaca {}×{}", frame.width, frame.height)
                         }
                     };
-                    self.log("Aperçu mis à jour.", false);
+                    if !self.landscape_video && !self.landscape_video_arm {
+                        self.log("Aperçu mis à jour.", false);
+                    }
                 }
                 Event::PreviewUnavailable(msg) => {
                     self.preview_loading = false;
@@ -273,16 +310,30 @@ impl SeeStarApp {
                 }
                 Event::Exposing { active } => {
                     self.exposing = active;
-                    self.preview_loading = active;
+                    if active && self.landscape_video_arm {
+                        self.landscape_video = true;
+                    }
+                    if !active {
+                        self.landscape_video = false;
+                        self.landscape_video_arm = false;
+                    }
+                    self.preview_loading = active && !self.landscape_video;
                     self.refresh_banner();
                 }
                 Event::HttpError(msg) => {
                     self.banner = Banner::HttpError;
                     self.banner_detail = msg.clone();
                     self.log(msg, true);
+                    if !self.exposing {
+                        self.landscape_video = false;
+                        self.landscape_video_arm = false;
+                    }
                 }
                 Event::AlpacaDisabled(msg) => {
                     self.connected = false;
+                    self.autofocusing = false;
+                    self.landscape_video = false;
+                    self.landscape_video_arm = false;
                     self.banner = Banner::AlpacaDisabled;
                     self.banner_detail = msg.clone();
                     self.log(msg, true);
@@ -307,6 +358,16 @@ impl SeeStarApp {
                         if !cam.name.is_empty() {
                             self.camera_label = cam.name.clone();
                         }
+                    }
+                    if self.on_landscape() {
+                        self.select_wide_for_landscape();
+                    }
+                }
+                Event::Autofocus { active } => {
+                    self.autofocusing = active;
+                    if !active {
+                        self.exposing = false;
+                        self.refresh_banner();
                     }
                 }
                 Event::Optics { index } => {
@@ -351,8 +412,13 @@ impl SeeStarApp {
         }
         self.config.last_ra = self.ra_input.clone();
         self.config.last_dec = self.dec_input.clone();
-        if let Ok(d) = config::parse_float_field(&self.duration_s) {
-            self.config.last_exposure_s = d;
+        if let Ok(d) = config::parse_exposure_seconds(&self.duration_s) {
+            if (0.001..=30.0).contains(&d) {
+                self.config.last_exposure_s = d;
+                if !self.on_landscape() {
+                    self.send(Command::SetPreviewDuration { duration_s: d });
+                }
+            }
         }
         if let Ok(step) = self.focus_step.trim().parse::<i32>() {
             self.config.last_focus_step = step.clamp(1, 10_000);
@@ -360,6 +426,8 @@ impl SeeStarApp {
         if let Ok(step) = config::parse_float_field(&self.altaz_step) {
             self.config.last_altaz_step = step.clamp(0.05, 30.0);
         }
+        store_day_exposure(&self.landscape_photo_s, &mut self.config.landscape_photo_s);
+        store_day_exposure(&self.landscape_video_s, &mut self.config.landscape_video_s);
         self.config.save();
         self.last_save = Instant::now();
     }
@@ -420,14 +488,10 @@ impl SeeStarApp {
     }
 
     fn on_expose(&mut self) {
-        let duration = match config::parse_float_field(&self.duration_s) {
-            Ok(v) if v > 0.0 && v <= 360.0 => v,
-            Ok(_) => {
-                self.log("Durée de pose : entre 0,1 s et 360 s.", true);
-                return;
-            }
+        let duration = match self.trial_duration() {
+            Ok(v) => v,
             Err(e) => {
-                self.log(format!("Durée : {e}"), true);
+                self.log(e, true);
                 return;
             }
         };
@@ -436,6 +500,7 @@ impl SeeStarApp {
         self.send(Command::StartExposure {
             duration_s: duration,
             light: self.light,
+            video: false,
         });
     }
 }
@@ -536,15 +601,20 @@ impl eframe::App for SeeStarApp {
                 i18n::CAMERA_1
             };
             ui.heading(format!("{} — {cam}", i18n::SECTION_PREVIEW));
-            if self.preview_loading {
+            if self.landscape_video || self.landscape_video_arm {
+                ui.label(i18n::LANDSCAPE_VIDEO_LIVE);
+            } else if self.preview_loading {
                 ui.label(i18n::PREVIEW_LOADING);
-            } else if let Some(tex) = &self.preview {
+            }
+            if let Some(tex) = &self.preview {
                 ui.label(&self.preview_caption);
                 let avail = ui.available_size();
                 let size = tex.size_vec2();
                 let scale = (avail.x / size.x).min(avail.y / size.y).min(1.0);
                 let draw = Vec2::new(size.x * scale, size.y * scale);
                 ui.image((tex.id(), draw));
+            } else if self.preview_loading || self.landscape_video || self.landscape_video_arm {
+                ui.add_space(8.0);
             } else if !self.preview_caption.is_empty() {
                 ui.label(RichText::new(&self.preview_caption).color(CONTROL));
                 ui.add_space(8.0);
@@ -573,8 +643,14 @@ impl SeeStarApp {
                 )
                 .clicked();
             if clicked && self.page != page {
+                if self.page == Page::Landscape {
+                    self.exit_landscape();
+                }
                 self.page = page;
                 self.page_notice.clear();
+                if self.page == Page::Landscape {
+                    self.open_landscape();
+                }
             }
         }
     }
@@ -594,7 +670,7 @@ impl SeeStarApp {
                 ui.separator();
                 self.ui_goto(ui);
                 ui.separator();
-                self.ui_altaz(ui);
+                self.ui_altaz(ui, i18n::SECTION_ALTAZ, i18n::ALTAZ_HINT);
                 ui.separator();
                 self.ui_focus(ui);
                 ui.separator();
@@ -602,6 +678,7 @@ impl SeeStarApp {
             }
             Page::DeepSky => self.ui_deep_sky(ui),
             Page::Planetary => self.ui_planetary(ui),
+            Page::Landscape => self.ui_landscape(ui),
             Page::Other => self.ui_other(ui),
         }
     }
@@ -791,7 +868,13 @@ impl SeeStarApp {
     fn ui_settings(&mut self, ui: &mut Ui) {
         ui.heading(i18n::PAGE_SETTINGS);
         ui.label(i18n::DURATION);
-        ui.add(egui::TextEdit::singleline(&mut self.duration_s).desired_width(80.0));
+        let duration_edit =
+            ui.add(egui::TextEdit::singleline(&mut self.duration_s).desired_width(120.0));
+        if duration_edit.changed() {
+            if let Ok(duration_s) = self.trial_duration() {
+                self.send(Command::SetPreviewDuration { duration_s });
+            }
+        }
         ui.weak(i18n::DURATION_SETTINGS_HINT);
         ui.add_space(8.0);
         ui.separator();
@@ -881,13 +964,241 @@ impl SeeStarApp {
         if ui.button(i18n::MOSAIC).clicked() {
             self.coming_soon(i18n::MOSAIC);
         }
-        if ui.button(i18n::LANDSCAPE).clicked() {
-            self.coming_soon(i18n::LANDSCAPE);
-        }
         if ui.button(i18n::STAR_TRAIL).clicked() {
             self.coming_soon(i18n::STAR_TRAIL);
         }
         self.show_notice(ui);
+    }
+
+    fn ui_landscape(&mut self, ui: &mut Ui) {
+        ui.heading(i18n::LANDSCAPE);
+        ui.weak(i18n::LANDSCAPE_INTRO);
+        ui.add_space(6.0);
+        self.ui_optics(ui);
+        ui.separator();
+
+        ui.heading(i18n::LANDSCAPE_EXPOSURE);
+        let mut kind = self.landscape_kind;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut kind, LandscapeKind::Photo, i18n::LANDSCAPE_PHOTO);
+            ui.radio_value(&mut kind, LandscapeKind::Video, i18n::LANDSCAPE_VIDEO);
+        });
+        if kind != self.landscape_kind {
+            if self.landscape_video || self.landscape_video_arm || self.exposing {
+                self.stop_landscape_capture();
+            }
+            self.landscape_kind = kind;
+            self.arm_landscape_duration();
+        }
+        ui.weak(match self.landscape_kind {
+            LandscapeKind::Photo => i18n::LANDSCAPE_PHOTO_HINT,
+            LandscapeKind::Video => i18n::LANDSCAPE_VIDEO_HINT,
+        });
+
+        let stops: &[(f64, &str)] = match self.landscape_kind {
+            LandscapeKind::Photo => PHOTO_STOPS,
+            LandscapeKind::Video => VIDEO_STOPS,
+        };
+        let mut edited = false;
+        {
+            let field = match self.landscape_kind {
+                LandscapeKind::Photo => &mut self.landscape_photo_s,
+                LandscapeKind::Video => &mut self.landscape_video_s,
+            };
+            let current = config::parse_exposure_seconds(field).ok();
+            ui.horizontal_wrapped(|ui| {
+                for (secs, label) in stops {
+                    let on = current.is_some_and(|v| exposure_near(v, *secs));
+                    if ui.selectable_label(on, *label).clicked() {
+                        *field = (*label).to_string();
+                        edited = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(i18n::DURATION);
+                let resp = ui.add(egui::TextEdit::singleline(field).desired_width(120.0));
+                if resp.changed() {
+                    edited = true;
+                }
+            });
+        }
+        if edited {
+            self.arm_landscape_duration();
+        }
+        match self.landscape_duration() {
+            Ok(seconds) => {
+                ui.weak(format!(
+                    "{} : {}.",
+                    i18n::LANDSCAPE_APPLIED,
+                    config::format_exposure(seconds)
+                ));
+            }
+            Err(err) => {
+                ui.label(RichText::new(err).color(CONTROL));
+            }
+        }
+        ui.weak(i18n::LANDSCAPE_EXPOSURE_HINT);
+        ui.add_space(4.0);
+        ui.label(RichText::new(i18n::LANDSCAPE_SHUTTER).strong());
+        self.ui_landscape_capture(ui);
+
+        ui.separator();
+        self.ui_altaz(ui, i18n::LANDSCAPE_FOV, i18n::LANDSCAPE_FOV_HINT);
+        ui.separator();
+        self.ui_focus(ui);
+    }
+
+    fn ui_landscape_capture(&mut self, ui: &mut Ui) {
+        let can_start = self.connected
+            && !self.exposing
+            && !self.slewing
+            && !self.autofocusing
+            && !self.landscape_video
+            && !self.landscape_video_arm;
+        match self.landscape_kind {
+            LandscapeKind::Photo => {
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(can_start, |ui| {
+                        if ui
+                            .add_sized(
+                                [200.0, 36.0],
+                                egui::Button::new(i18n::LANDSCAPE_TAKE_PHOTO),
+                            )
+                            .clicked()
+                        {
+                            self.start_landscape_capture(false);
+                        }
+                    });
+                    ui.add_enabled_ui(self.connected && self.exposing, |ui| {
+                        if ui.button(i18n::STOP_EXPOSURE).clicked() {
+                            self.send(Command::StopExposure);
+                        }
+                    });
+                });
+            }
+            LandscapeKind::Video => {
+                let running = self.landscape_video || self.landscape_video_arm;
+                if running {
+                    if ui
+                        .add_sized(
+                            [200.0, 36.0],
+                            egui::Button::new(i18n::LANDSCAPE_STOP_VIDEO),
+                        )
+                        .clicked()
+                    {
+                        self.stop_landscape_capture();
+                    }
+                } else {
+                    ui.add_enabled_ui(can_start, |ui| {
+                        if ui
+                            .add_sized(
+                                [200.0, 36.0],
+                                egui::Button::new(i18n::LANDSCAPE_START_VIDEO),
+                            )
+                            .clicked()
+                        {
+                            self.start_landscape_capture(true);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    fn open_landscape(&mut self) {
+        self.page_notice.clear();
+        if self.connected && self.exposing {
+            self.send(Command::StopExposure);
+        }
+        if self.connected {
+            self.send(Command::SetTracking { on: false });
+            self.select_wide_for_landscape();
+        }
+        self.arm_landscape_duration();
+    }
+
+    fn exit_landscape(&mut self) {
+        if self.landscape_video || self.landscape_video_arm || self.exposing {
+            self.stop_landscape_capture();
+        }
+        self.restore_trial_preview();
+    }
+
+    fn stop_landscape_capture(&mut self) {
+        self.landscape_video_arm = false;
+        self.landscape_video = false;
+        if self.connected {
+            self.send(Command::StopExposure);
+        }
+    }
+
+    fn start_landscape_capture(&mut self, video: bool) {
+        let duration = match self.landscape_duration() {
+            Ok(seconds) => seconds,
+            Err(err) => {
+                self.log(err, true);
+                return;
+            }
+        };
+        if !self.connected {
+            return;
+        }
+        self.persist();
+        if video {
+            self.landscape_video_arm = true;
+        }
+        self.send(Command::StartExposure {
+            duration_s: duration,
+            light: true,
+            video,
+        });
+    }
+
+    fn landscape_duration(&self) -> Result<f64, String> {
+        let field = match self.landscape_kind {
+            LandscapeKind::Photo => &self.landscape_photo_s,
+            LandscapeKind::Video => &self.landscape_video_s,
+        };
+        let seconds = config::parse_exposure_seconds(field)?;
+        if !(0.001..=2.0).contains(&seconds) {
+            return Err(i18n::LANDSCAPE_RANGE.into());
+        }
+        Ok(seconds)
+    }
+
+    fn arm_landscape_duration(&self) {
+        if let Ok(duration_s) = self.landscape_duration() {
+            self.send(Command::SetPreviewDuration { duration_s });
+        }
+    }
+
+    fn restore_trial_preview(&self) {
+        let parsed = config::parse_exposure_seconds(&self.duration_s).unwrap_or(2.0);
+        self.send(Command::SetPreviewDuration {
+            duration_s: parsed.clamp(0.001, 30.0),
+        });
+    }
+
+    fn trial_duration(&self) -> Result<f64, String> {
+        let seconds = config::parse_exposure_seconds(&self.duration_s)?;
+        if !(0.001..=30.0).contains(&seconds) {
+            return Err("Durée de pose : entre 1 ms et 30 s.".into());
+        }
+        Ok(seconds)
+    }
+
+    fn select_wide_for_landscape(&mut self) {
+        if self.cameras.get(1).is_some_and(|cam| cam.present) && self.selected_optics != 1 {
+            self.selected_optics = 1;
+            self.preview = None;
+            self.preview_caption.clear();
+            self.send(Command::SelectOptics { index: 1 });
+        }
+    }
+
+    fn on_landscape(&self) -> bool {
+        self.page == Page::Landscape
     }
 
     fn coming_soon(&mut self, name: &str) {
@@ -910,37 +1221,73 @@ impl SeeStarApp {
 
     fn ui_exposure(&mut self, ui: &mut Ui) {
         ui.heading(i18n::SECTION_EXPOSURE);
-        let shown = if self.duration_s.trim().is_empty() {
-            i18n::UNKNOWN.to_string()
-        } else {
-            format!("{} s", self.duration_s.trim())
-        };
-        kv(ui, i18n::DURATION, shown);
+        let current = config::parse_exposure_seconds(&self.duration_s).ok();
+        let mut edited = false;
+        ui.horizontal_wrapped(|ui| {
+            for (secs, label) in TRIAL_STOPS {
+                let on = current.is_some_and(|v| exposure_near(v, *secs));
+                if ui.selectable_label(on, *label).clicked() {
+                    self.duration_s = (*label).to_string();
+                    edited = true;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(i18n::DURATION);
+            let resp =
+                ui.add(egui::TextEdit::singleline(&mut self.duration_s).desired_width(120.0));
+            if resp.changed() {
+                edited = true;
+            }
+        });
+        if edited {
+            if let Ok(duration_s) = self.trial_duration() {
+                self.send(Command::SetPreviewDuration { duration_s });
+            }
+        }
+        match self.trial_duration() {
+            Ok(seconds) => {
+                ui.weak(format!(
+                    "{} : {}.",
+                    i18n::DURATION,
+                    config::format_exposure(seconds)
+                ));
+            }
+            Err(err) => {
+                ui.label(RichText::new(err).color(CONTROL));
+            }
+        }
         ui.weak(i18n::DURATION_FROM_SETTINGS);
         ui.checkbox(&mut self.light, i18n::LIGHT_FRAME);
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(self.connected && !self.exposing, |ui| {
-                if ui.button(i18n::START_EXPOSURE).clicked() {
-                    self.on_expose();
-                }
-            });
+            ui.add_enabled_ui(
+                self.connected && !self.exposing && !self.autofocusing,
+                |ui| {
+                    if ui.button(i18n::START_EXPOSURE).clicked() {
+                        self.on_expose();
+                    }
+                },
+            );
             ui.add_enabled_ui(self.connected && self.exposing, |ui| {
                 if ui.button(i18n::STOP_EXPOSURE).clicked() {
                     self.send(Command::StopExposure);
                 }
             });
-            ui.add_enabled_ui(self.connected && !self.exposing, |ui| {
-                if ui.button(i18n::REFRESH_PREVIEW).clicked() {
-                    self.preview_loading = true;
-                    self.send(Command::FetchPreview);
-                }
-            });
+            ui.add_enabled_ui(
+                self.connected && !self.exposing && !self.autofocusing,
+                |ui| {
+                    if ui.button(i18n::REFRESH_PREVIEW).clicked() {
+                        self.preview_loading = true;
+                        self.send(Command::FetchPreview);
+                    }
+                },
+            );
         });
     }
 
-    fn ui_altaz(&mut self, ui: &mut Ui) {
-        ui.heading(i18n::SECTION_ALTAZ);
-        ui.weak(i18n::ALTAZ_HINT);
+    fn ui_altaz(&mut self, ui: &mut Ui, heading: &str, hint: &str) {
+        ui.heading(heading);
+        ui.weak(hint);
         ui.horizontal(|ui| {
             ui.label(i18n::ALTAZ_STEP);
             ui.add(egui::TextEdit::singleline(&mut self.altaz_step).desired_width(70.0));
@@ -1078,8 +1425,9 @@ impl SeeStarApp {
             ui.label(i18n::FOCUS_STEP);
             ui.add(egui::TextEdit::singleline(&mut self.focus_step).desired_width(70.0));
         });
+        let locked = moving || self.autofocusing;
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(!moving, |ui| {
+            ui.add_enabled_ui(!locked, |ui| {
                 if ui.button(i18n::FOCUS_IN).clicked() {
                     self.on_focus_nudge(-1);
                 }
@@ -1087,20 +1435,33 @@ impl SeeStarApp {
                     self.on_focus_nudge(1);
                 }
             });
-            ui.add_enabled_ui(moving, |ui| {
+            if self.autofocusing {
                 if ui.button(i18n::FOCUS_HALT).clicked() {
                     self.focuser_error.clear();
-                    self.send(Command::FocuserHalt {
-                        index: self.selected_optics,
-                    });
+                    self.send(Command::StopExposure);
                 }
-            });
+            } else {
+                ui.add_enabled_ui(!moving, |ui| {
+                    if ui.button(i18n::AUTOFOCUS).clicked() {
+                        self.on_autofocus();
+                    }
+                });
+                ui.add_enabled_ui(moving, |ui| {
+                    if ui.button(i18n::FOCUS_HALT).clicked() {
+                        self.focuser_error.clear();
+                        self.send(Command::FocuserHalt {
+                            index: self.selected_optics,
+                        });
+                    }
+                });
+            }
         });
+        ui.weak(i18n::AUTOFOCUS_HINT);
         if st.absolute != Some(false) {
             ui.horizontal(|ui| {
                 ui.label(i18n::FOCUS_ABS);
                 ui.add(egui::TextEdit::singleline(&mut self.focus_goto).desired_width(80.0));
-                ui.add_enabled_ui(!moving, |ui| {
+                ui.add_enabled_ui(!locked, |ui| {
                     if ui.button(i18n::FOCUS_ABS_GO).clicked() {
                         self.on_focus_goto();
                     }
@@ -1110,6 +1471,43 @@ impl SeeStarApp {
         if !self.focuser_error.is_empty() {
             ui.label(RichText::new(&self.focuser_error).color(CONTROL));
         }
+    }
+
+    fn on_autofocus(&mut self) {
+        let idx = self.selected_optics;
+        let st = &self.focusers[idx as usize];
+        if effective_focus_position(st).is_none() {
+            let msg = "Position inconnue : autofocus impossible.".to_string();
+            self.focuser_error = msg.clone();
+            self.log(msg, true);
+            return;
+        }
+        let step = match self.focus_step.trim().replace(',', ".").parse::<f64>() {
+            Ok(v) if v >= 1.0 => v.round() as i32,
+            _ => {
+                self.focuser_error = "Le pas doit être un entier ≥ 1.".into();
+                return;
+            }
+        };
+        let duration_s = if self.on_landscape() {
+            self.landscape_duration()
+        } else {
+            self.trial_duration()
+        };
+        let duration_s = match duration_s {
+            Ok(seconds) => seconds,
+            Err(err) => {
+                self.log(err, true);
+                return;
+            }
+        };
+        self.focuser_error.clear();
+        self.persist();
+        self.send(Command::Autofocus {
+            index: idx,
+            step,
+            duration_s,
+        });
     }
 
     fn on_focus_nudge(&mut self, sign: i32) {
@@ -1238,6 +1636,76 @@ fn format_duration(v: f64) -> String {
     }
 }
 
+const TRIAL_STOPS: &[(f64, &str)] = &[
+    (1.0 / 1000.0, "1/1000"),
+    (1.0 / 500.0, "1/500"),
+    (1.0 / 250.0, "1/250"),
+    (1.0 / 125.0, "1/125"),
+    (1.0 / 60.0, "1/60"),
+    (1.0 / 30.0, "1/30"),
+    (1.0 / 15.0, "1/15"),
+    (1.0 / 8.0, "1/8"),
+    (1.0 / 4.0, "1/4"),
+    (1.0 / 2.0, "1/2"),
+    (1.0, "1 s"),
+    (2.0, "2 s"),
+    (5.0, "5 s"),
+    (10.0, "10 s"),
+    (15.0, "15 s"),
+    (30.0, "30 s"),
+];
+
+const PHOTO_STOPS: &[(f64, &str)] = &[
+    (1.0 / 1000.0, "1/1000"),
+    (1.0 / 500.0, "1/500"),
+    (1.0 / 250.0, "1/250"),
+    (1.0 / 125.0, "1/125"),
+    (1.0 / 60.0, "1/60"),
+    (1.0 / 30.0, "1/30"),
+    (1.0 / 15.0, "1/15"),
+    (1.0 / 8.0, "1/8"),
+    (1.0 / 4.0, "1/4"),
+    (1.0 / 2.0, "1/2"),
+    (1.0, "1 s"),
+];
+
+const VIDEO_STOPS: &[(f64, &str)] = &[
+    (1.0 / 250.0, "1/250"),
+    (1.0 / 125.0, "1/125"),
+    (1.0 / 60.0, "1/60"),
+    (1.0 / 30.0, "1/30"),
+    (1.0 / 15.0, "1/15"),
+    (1.0 / 8.0, "1/8"),
+    (1.0 / 4.0, "1/4"),
+];
+
+fn exposure_near(a: f64, b: f64) -> bool {
+    let scale = a.abs().max(b.abs()).max(1e-9);
+    (a - b).abs() / scale < 0.02
+}
+
+fn exposure_field(seconds: f64, stops: &[(f64, &str)]) -> String {
+    for (value, label) in stops {
+        if exposure_near(seconds, *value) {
+            return (*label).to_string();
+        }
+    }
+    if seconds < 0.1 {
+        config::format_exposure(seconds)
+    } else {
+        let rounded = (seconds * 1000.0).round() / 1000.0;
+        format!("{rounded}").replace('.', ",")
+    }
+}
+
+fn store_day_exposure(field: &str, dest: &mut f64) {
+    if let Ok(seconds) = config::parse_exposure_seconds(field) {
+        if (0.001..=2.0).contains(&seconds) {
+            *dest = seconds;
+        }
+    }
+}
+
 /// Cible Alt-Az. `None` si l’altitude est déjà en butée dans le sens demandé.
 fn target_altaz(alt: f64, az: f64, d_alt: f64, d_az: f64) -> Option<(f64, f64)> {
     let altitude = (alt + d_alt).clamp(0.0, 90.0);
@@ -1272,7 +1740,7 @@ fn chrono_lite() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::target_altaz;
+    use super::{exposure_near, target_altaz};
 
     #[test]
     fn altaz_step_wraps_azimuth_and_stops_at_altitude_limits() {
@@ -1289,5 +1757,12 @@ mod tests {
         assert!(target_altaz(0.0, 10.0, -1.0, 0.0).is_none());
         assert!((super::signed_az_delta(359.0, 1.0) - 2.0).abs() < 1e-9);
         assert!((super::signed_az_delta(1.0, 359.0) + 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn day_stops_match_their_labels() {
+        assert!(exposure_near(1.0 / 125.0, 0.008));
+        assert!(exposure_near(1.0 / 30.0, 0.033333));
+        assert!(!exposure_near(0.008, 0.004));
     }
 }
