@@ -10,8 +10,12 @@ use crate::alpaca::{
     AlpacaClient, AlpacaError, CameraExtras, CameraStatus, ConnectKind, DiscoveredDevice,
     FocuserStatus, PreviewFrame, TelescopeStatus,
 };
-use crate::imaging::{frame_to_preview, ImagingClient, ImagingError};
-use crate::jsonrpc::{ConnectOptions, FilterPosition, JsonRpcClient, JsonRpcError};
+use crate::imaging::{
+    frame_to_preview, ImagingClient, ImagingError, IMAGE_PORT, WIDE_IMAGE_PORT,
+};
+use crate::jsonrpc::{
+    ConnectOptions, FilterPosition, JsonRpcClient, JsonRpcError, WIDE_CONTROL_PORT,
+};
 use crate::stellarium::{
     self, SkyObject, StellariumClient, StellariumError, StellariumState, DEFAULT_PORT,
 };
@@ -116,6 +120,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
     let mut client: Option<AlpacaClient> = None;
     let mut jsonrpc: Option<JsonRpcClient> = None;
     let mut connected_ip: Option<String> = None;
+    let mut interop_pem_path: Option<std::path::PathBuf> = None;
     let mut live_view: Option<LiveViewTask> = None;
     let mut poll = interval(Duration::from_millis(250));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -218,9 +223,20 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                         )));
                                     }
                                     client = Some(c);
+                                    interop_pem_path = interop_pem
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(std::path::PathBuf::from)
+                                        .or_else(|| {
+                                            crate::jsonrpc::discover_interop_pem(None)
+                                        });
                                     attach_jsonrpc(
                                         &ip,
-                                        interop_pem.as_deref(),
+                                        interop_pem_path
+                                            .as_ref()
+                                            .map(|p| p.display().to_string())
+                                            .as_deref(),
                                         &mut jsonrpc,
                                         &evt,
                                     )
@@ -246,6 +262,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                         }
                         jsonrpc = None;
                         connected_ip = None;
+                        interop_pem_path = None;
                         capture = None;
                         if autofocus.take().is_some() {
                             let _ = evt.send(Event::Autofocus { active: false });
@@ -583,7 +600,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                         }
                     }
                     Command::StartLiveView => {
-                        let Some(rpc) = jsonrpc.as_ref() else {
+                        if jsonrpc.is_none() {
                             let _ = evt.send(Event::JsonRpcError(
                                 "JSON-RPC indisponible — fermez l’app officielle et reconnectez."
                                     .into(),
@@ -600,24 +617,17 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                 let _ = evt.send(Event::Exposing { active: false });
                             }
                         }
-                        stop_live_view(&mut live_view, Some(rpc), &evt).await;
-                        match rpc.start_view("star").await {
-                            Ok(()) => {
-                                let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-                                let evt_bg = evt.clone();
-                                let join = tokio::spawn(async move {
-                                    run_live_view_loop(ip, stop_rx, evt_bg).await;
-                                });
-                                live_view = Some(LiveViewTask {
-                                    stop: stop_tx,
-                                    join,
-                                });
-                                let _ = evt.send(Event::LiveView { active: true });
-                                let _ = evt.send(Event::Info(
-                                    "Viseur temps réel démarré (TCP 4800).".into(),
-                                ));
-                            }
-                            Err(err) => emit_jsonrpc_fail(&evt, err),
+                        if let Err(err) = start_live_view_session(
+                            &mut live_view,
+                            jsonrpc.as_ref(),
+                            &ip,
+                            camera_index,
+                            interop_pem_path.clone(),
+                            &evt,
+                        )
+                        .await
+                        {
+                            emit_jsonrpc_fail(&evt, err);
                         }
                     }
                     Command::StopLiveView => {
@@ -995,6 +1005,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             ));
                             continue;
                         }
+                        let optics_changed = camera_index != index;
                         camera_index = index;
                         let _ = evt.send(Event::Optics { index });
                         let label = if index == 0 {
@@ -1005,6 +1016,23 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                         let _ = evt.send(Event::Info(format!(
                             "Optique : caméra {index} ({label}) + focuser {index}."
                         )));
+                        // Relancer le viseur sur le bon port (4800 ↔ 4804).
+                        if optics_changed && live_view.is_some() {
+                            if let Some(ip) = connected_ip.clone() {
+                                if let Err(err) = start_live_view_session(
+                                    &mut live_view,
+                                    jsonrpc.as_ref(),
+                                    &ip,
+                                    camera_index,
+                                    interop_pem_path.clone(),
+                                    &evt,
+                                )
+                                .await
+                                {
+                                    emit_jsonrpc_fail(&evt, err);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1601,6 +1629,38 @@ fn emit_preview(evt: &Sender<Event>, result: Result<PreviewFrame, AlpacaError>) 
 struct LiveViewTask {
     stop: tokio::sync::watch::Sender<bool>,
     join: tokio::task::JoinHandle<()>,
+    /// `true` = la vue `iscope_*` tourne sur le JSON-RPC principal (4700).
+    stop_main_view: bool,
+}
+
+async fn start_live_view_session(
+    live_view: &mut Option<LiveViewTask>,
+    main_rpc: Option<&JsonRpcClient>,
+    ip: &str,
+    camera_index: u8,
+    interop_pem: Option<std::path::PathBuf>,
+    evt: &Sender<Event>,
+) -> Result<(), JsonRpcError> {
+    stop_live_view(live_view, main_rpc, evt).await;
+    let wide = camera_index >= 1;
+    if !wide {
+        let rpc = main_rpc.ok_or_else(|| {
+            JsonRpcError::Other("JSON-RPC 4700 indisponible pour le viseur télé.".into())
+        })?;
+        rpc.start_view("star").await?;
+    }
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let evt_bg = evt.clone();
+    let ip = ip.to_string();
+    let join = tokio::spawn(async move {
+        run_live_view_loop(ip, wide, interop_pem, stop_rx, evt_bg).await;
+    });
+    *live_view = Some(LiveViewTask {
+        stop: stop_tx,
+        join,
+        stop_main_view: !wide,
+    });
+    Ok(())
 }
 
 async fn attach_jsonrpc(
@@ -1614,7 +1674,15 @@ async fn attach_jsonrpc(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
-    match JsonRpcClient::connect_with(ip, ConnectOptions { interop_pem: pem }).await {
+    match JsonRpcClient::connect_with(
+        ip,
+        ConnectOptions {
+            interop_pem: pem,
+            ..ConnectOptions::default()
+        },
+    )
+    .await
+    {
         Ok(rpc) => {
             let heater = rpc.get_dew_heater().await.unwrap_or(false);
             let filter = rpc.get_filter().await.ok();
@@ -1666,71 +1734,157 @@ async fn stop_live_view(
     let Some(task) = live_view.take() else {
         return;
     };
+    let stop_main = task.stop_main_view;
     let _ = task.stop.send(true);
     let _ = task.join.await;
-    if let Some(rpc) = rpc {
-        let _ = rpc.stop_view().await;
+    if stop_main {
+        if let Some(rpc) = rpc {
+            let _ = rpc.stop_view().await;
+        }
     }
     let _ = evt.send(Event::LiveView { active: false });
 }
 
 async fn run_live_view_loop(
     ip: String,
+    wide: bool,
+    interop_pem: Option<std::path::PathBuf>,
     mut stop: tokio::sync::watch::Receiver<bool>,
     evt: Sender<Event>,
 ) {
-    let mut client = match ImagingClient::connect(&ip).await {
+    // Grand-angle = second imageur (4702 + 4804), pas le flux télé 4800.
+    let wide_rpc = if wide {
+        match JsonRpcClient::connect_with(
+            &ip,
+            ConnectOptions {
+                interop_pem: interop_pem.clone(),
+                control_port: WIDE_CONTROL_PORT,
+            },
+        )
+        .await
+        {
+            Ok(rpc) => match rpc.start_view("star").await {
+                Ok(()) => Some(rpc),
+                Err(err) => {
+                    let _ = evt.send(Event::JsonRpcError(format!(
+                        "Viseur grand-angle (:{WIDE_CONTROL_PORT}) : {err}"
+                    )));
+                    let _ = evt.send(Event::LiveView { active: false });
+                    return;
+                }
+            },
+            Err(err) => {
+                let _ = evt.send(Event::JsonRpcError(format!(
+                    "Grand-angle JSON-RPC :{WIDE_CONTROL_PORT} injoignable : {err}"
+                )));
+                let _ = evt.send(Event::LiveView { active: false });
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let image_port = if wide { WIDE_IMAGE_PORT } else { IMAGE_PORT };
+    let mut client = match ImagingClient::connect_port(&ip, image_port).await {
         Ok(c) => c,
         Err(err) => {
             let _ = evt.send(Event::JsonRpcError(err.to_string()));
             let _ = evt.send(Event::LiveView { active: false });
+            if let Some(rpc) = wide_rpc.as_ref() {
+                let _ = rpc.stop_view().await;
+            }
             return;
         }
     };
+    // Heartbeat d’abord (comme l’app officielle), puis demande de flux.
+    if let Err(err) = client.heartbeat().await {
+        let _ = evt.send(Event::JsonRpcError(err.to_string()));
+        let _ = evt.send(Event::LiveView { active: false });
+        if let Some(rpc) = wide_rpc.as_ref() {
+            let _ = rpc.stop_view().await;
+        }
+        return;
+    }
     if let Err(err) = client.begin_streaming().await {
         let _ = evt.send(Event::JsonRpcError(err.to_string()));
         let _ = evt.send(Event::LiveView { active: false });
+        if let Some(rpc) = wide_rpc.as_ref() {
+            let _ = rpc.stop_view().await;
+        }
         return;
     }
+    let optic = if wide { "grand-angle" } else { "téléobjectif" };
+    let _ = evt.send(Event::LiveView { active: true });
+    let _ = evt.send(Event::Info(format!(
+        "Viseur {optic} démarré (TCP {image_port}) — attente des trames…"
+    )));
+    info!("viseur {optic} : begin_streaming OK sur :{image_port}");
     let mut last_hb = Instant::now();
+    let mut got_frame = false;
     loop {
         if *stop.borrow() {
             break;
         }
         if last_hb.elapsed() >= Duration::from_secs(4) {
             if client.heartbeat().await.is_err() {
+                warn!("viseur : heartbeat échoué");
                 break;
             }
             last_hb = Instant::now();
         }
+        // Ne pas couper next_image_frame avec un timeout court : une trame
+        // Bayer 1080p (~4 Mo) dépasse facilement 800 ms, et annuler mid-read
+        // désynchronise le socket pour de bon.
         tokio::select! {
             _ = stop.changed() => {
                 if *stop.borrow() {
                     break;
                 }
             }
-            result = tokio::time::timeout(Duration::from_millis(800), client.next_image_frame()) => {
+            result = client.next_image_frame() => {
                 match result {
-                    Ok(Ok(raw)) => match frame_to_preview(&raw) {
+                    Ok(raw) => match frame_to_preview(&raw) {
                         Ok(frame) => {
+                            if !got_frame {
+                                got_frame = true;
+                                info!(
+                                    "viseur {optic} : première trame {}×{} type={}",
+                                    raw.width, raw.height, raw.img_type
+                                );
+                                let _ = evt.send(Event::Info(format!(
+                                    "Viseur {optic} : image {}×{}.",
+                                    frame.width, frame.height
+                                )));
+                            }
                             let _ = evt.send(Event::Preview(frame));
                         }
                         Err(ImagingError::Skip(_)) => {}
                         Err(err) => {
-                            warn!("trame viseur : {err}");
+                            warn!(
+                                "trame viseur type={} {}×{} : {err}",
+                                raw.img_type, raw.width, raw.height
+                            );
                         }
                     },
-                    Ok(Err(ImagingError::Disconnected)) => break,
-                    Ok(Err(err)) => {
+                    Err(ImagingError::Disconnected) => break,
+                    Err(err) => {
                         let _ = evt.send(Event::JsonRpcError(err.to_string()));
                         break;
                     }
-                    Err(_) => {}
                 }
             }
         }
     }
     let _ = client.stop_streaming().await;
+    if let Some(rpc) = wide_rpc {
+        let _ = rpc.stop_view().await;
+    }
+    if !got_frame {
+        let _ = evt.send(Event::JsonRpcError(format!(
+            "Viseur {optic} : aucune trame reçue (bras ouvert ? app officielle fermée ?)."
+        )));
+    }
     let _ = evt.send(Event::LiveView { active: false });
 }
 

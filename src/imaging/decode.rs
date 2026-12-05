@@ -1,4 +1,4 @@
-use crate::alpaca::{decode_live_bayer_u16, decode_preview, PreviewFrame, PreviewSource};
+use crate::alpaca::{decode_live_bayer_u16_endian, decode_preview, PreviewFrame, PreviewSource};
 
 use super::client::{ImagingError, RawFrame};
 
@@ -7,8 +7,13 @@ pub fn frame_to_preview(frame: &RawFrame) -> Result<PreviewFrame, ImagingError> 
     match frame.img_type {
         0 => Err(ImagingError::Skip("ack")),
         1 => {
-            // Preview Bayer 16-bit (begin_streaming).
-            decode_live_bayer_u16(frame.width, frame.height, &frame.payload)
+            // Preview Bayer 16-bit row-major (begin_streaming).
+            decode_live_bayer_u16_endian(
+                frame.width,
+                frame.height,
+                &frame.payload,
+                frame.big_endian,
+            )
                 .map(|mut p| {
                     p.source = PreviewSource::Live;
                     p

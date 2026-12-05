@@ -83,11 +83,15 @@ fn decode_jpeg(bytes: &[u8]) -> Result<PreviewFrame, AlpacaError> {
     })
 }
 
-/// Bayer 16-bit little-endian (flux TCP 4800 `begin_streaming`, img_type=1).
-pub fn decode_live_bayer_u16(
+/// Bayer 16-bit du flux TCP 4800 (`begin_streaming`, img_type=1).
+///
+/// Contrairement à Alpaca ImageBytes (column-major), le payload SeeStar est
+/// row-major (`reshape(height, width)`), comme NumPy / OpenCV.
+pub fn decode_live_bayer_u16_endian(
     width: u32,
     height: u32,
     payload: &[u8],
+    big_endian: bool,
 ) -> Result<PreviewFrame, AlpacaError> {
     if width == 0 || height == 0 {
         return Err(AlpacaError::Preview(
@@ -104,14 +108,27 @@ pub fn decode_live_bayer_u16(
     }
     let samples: Vec<f32> = payload[..expected]
         .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]) as f32)
+        .map(|b| {
+            let v = if big_endian {
+                u16::from_be_bytes([b[0], b[1]])
+            } else {
+                u16::from_le_bytes([b[0], b[1]])
+            };
+            v as f32
+        })
         .collect();
-    // Même phase que le SeeStar sur ImageBytes Alpaca (GRBG).
+    // Phase GRBG (même que ImageBytes Alpaca / COLOR_BAYER_GRBG2BGR).
     let phase = BayerPhase {
         offset_x: 1,
         offset_y: 0,
     };
-    let (w, h, rgba) = debayer_preview(width as usize, height as usize, &samples, phase);
+    let (w, h, rgba) = debayer_preview(
+        width as usize,
+        height as usize,
+        &samples,
+        phase,
+        SampleLayout::RowMajor,
+    );
     Ok(PreviewFrame {
         width: w,
         height: h,
@@ -179,7 +196,8 @@ fn decode_image_bytes(bytes: &[u8], bayer: Option<BayerPhase>) -> Result<Preview
         }
         stretch_color_to_rgba(&red, &green, &blue)
     } else if let Some(phase) = bayer {
-        let (w, h, rgba) = debayer_preview(dim1, dim2, &samples, phase);
+        let (w, h, rgba) =
+            debayer_preview(dim1, dim2, &samples, phase, SampleLayout::ColumnMajor);
         return Ok(PreviewFrame {
             width: w,
             height: h,
@@ -323,21 +341,38 @@ fn scale_channel(v: f32, lo: f32, span: f32) -> u8 {
     (t * 255.0).round() as u8
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleLayout {
+    /// Alpaca ImageBytes : index `x * height + y`.
+    ColumnMajor,
+    /// Flux TCP 4800 / NumPy : index `y * width + x`.
+    RowMajor,
+}
+
+#[inline]
+fn sample_at(samples: &[f32], width: usize, height: usize, x: usize, y: usize, layout: SampleLayout) -> f32 {
+    match layout {
+        SampleLayout::ColumnMajor => samples[x * height + y],
+        SampleLayout::RowMajor => samples[y * width + x],
+    }
+}
+
 fn debayer_preview(
     width: usize,
     height: usize,
     samples: &[f32],
     phase: BayerPhase,
+    layout: SampleLayout,
 ) -> (u32, u32, Vec<u8>) {
     let (nw, nh) = scaled_size(width as u32, height as u32);
     let shrink_x = if nw == 0 { 1 } else { width as u32 / nw };
     let shrink_y = if nh == 0 { 1 } else { height as u32 / nh };
     let (ow, oh, red, green, blue) = if shrink_x >= 2 && shrink_y >= 2 {
         let (red, green, blue) =
-            bin_bayer(width, height, samples, phase, nw as usize, nh as usize);
+            bin_bayer(width, height, samples, phase, nw as usize, nh as usize, layout);
         (nw, nh, red, green, blue)
     } else {
-        let (red, green, blue) = bilinear_bayer(width, height, samples, phase);
+        let (red, green, blue) = bilinear_bayer(width, height, samples, phase, layout);
         (width as u32, height as u32, red, green, blue)
     };
     let rgba = stretch_color_to_rgba(&red, &green, &blue);
@@ -374,6 +409,7 @@ fn bin_bayer(
     phase: BayerPhase,
     out_w: usize,
     out_h: usize,
+    layout: SampleLayout,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let n = out_w.saturating_mul(out_h);
     let mut red = vec![0f32; n];
@@ -396,7 +432,7 @@ fn bin_bayer(
             let mut bn = 0.0;
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let v = samples[x * height + y];
+                    let v = sample_at(samples, width, height, x, y, layout);
                     match cfa(x, y, phase) {
                         Cfa::R => {
                             rs += v;
@@ -427,6 +463,7 @@ fn bilinear_bayer(
     height: usize,
     samples: &[f32],
     phase: BayerPhase,
+    layout: SampleLayout,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let n = width.saturating_mul(height);
     let mut red = vec![0f32; n];
@@ -438,7 +475,7 @@ fn bilinear_bayer(
     let at = |x: isize, y: isize| -> f32 {
         let x = x.clamp(0, width as isize - 1) as usize;
         let y = y.clamp(0, height as isize - 1) as usize;
-        samples[x * height + y]
+        sample_at(samples, width, height, x, y, layout)
     };
     for y in 0..height {
         for x in 0..width {
@@ -678,10 +715,25 @@ mod tests {
                 };
             }
         }
-        let (red, green, blue) = bin_bayer(w, h, &samples, phase, 2, 2);
+        let (red, green, blue) =
+            bin_bayer(w, h, &samples, phase, 2, 2, SampleLayout::ColumnMajor);
         assert!(red[0] > 2000.0, "{}", red[0]);
         assert!(green[0] < 200.0, "{}", green[0]);
         assert!(blue[0] < 50.0, "{}", blue[0]);
+    }
+
+    #[test]
+    fn live_bayer_uses_row_major_layout() {
+        // Motif 2×2 GRBG en row-major (comme TCP 4800) : seul R est fort.
+        let mut payload = Vec::new();
+        for v in [0u16, 4000, 0, 0] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let frame = decode_live_bayer_u16_endian(2, 2, &payload, false).unwrap();
+        assert_eq!((frame.width, frame.height), (2, 2));
+        // Pixel (1,0) = rouge CFA.
+        let pix = &frame.rgba[4..7];
+        assert!(pix[0] > pix[1] && pix[0] > pix[2], "{pix:?}");
     }
 
     #[test]

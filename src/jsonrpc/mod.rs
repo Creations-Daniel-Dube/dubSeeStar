@@ -10,5 +10,7 @@ mod methods;
 mod rpc1;
 
 pub use auth::discover_interop_pem;
-pub use client::{ConnectOptions, JsonRpcClient, JsonRpcError, CONTROL_PORT};
+pub use client::{
+    ConnectOptions, JsonRpcClient, JsonRpcError, CONTROL_PORT, WIDE_CONTROL_PORT,
+};
 pub use methods::FilterPosition;

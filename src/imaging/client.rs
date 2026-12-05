@@ -8,9 +8,12 @@ use tracing::debug;
 
 /// Port image binaire (téléobjectif).
 pub const IMAGE_PORT: u16 = 4800;
+/// Port image binaire (grand-angle, S30 / S30 Pro).
+pub const WIDE_IMAGE_PORT: u16 = 4804;
 
 const MAGIC: u16 = 0x03C3;
-const READ_TIMEOUT: Duration = Duration::from_secs(8);
+/// Assez long pour une trame Bayer 1080p (~4 Mo) sur Wi‑Fi lent.
+const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Error)]
 pub enum ImagingError {
@@ -31,18 +34,29 @@ pub struct RawFrame {
     pub img_type: u8,
     pub width: u32,
     pub height: u32,
+    /// Flag `is_big_endian` de l’en-tête (octet 12).
+    pub big_endian: bool,
     pub payload: Vec<u8>,
 }
 
-/// Client TCP 4800 (commandes JSON + trames binaires).
+/// Client TCP image (4800 télé / 4804 grand-angle).
 pub struct ImagingClient {
     stream: TcpStream,
     next_id: u32,
+    port: u16,
 }
 
 impl ImagingClient {
     pub async fn connect(ip: &str) -> Result<Self, ImagingError> {
-        let addr = format!("{ip}:{IMAGE_PORT}");
+        Self::connect_port(ip, IMAGE_PORT).await
+    }
+
+    pub async fn connect_wide(ip: &str) -> Result<Self, ImagingError> {
+        Self::connect_port(ip, WIDE_IMAGE_PORT).await
+    }
+
+    pub async fn connect_port(ip: &str, port: u16) -> Result<Self, ImagingError> {
+        let addr = format!("{ip}:{port}");
         let stream = timeout(Duration::from_secs(5), TcpStream::connect(&addr))
             .await
             .map_err(|_| ImagingError::Unreachable(format!("délai {addr}")))?
@@ -51,7 +65,12 @@ impl ImagingClient {
         Ok(Self {
             stream,
             next_id: 1,
+            port,
         })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     pub async fn begin_streaming(&mut self) -> Result<(), ImagingError> {
@@ -109,6 +128,7 @@ impl ImagingClient {
 
         let header_size = u16::from_be_bytes([named[4], named[5]]) as usize;
         let length = u32::from_be_bytes([named[6], named[7], named[8], named[9]]) as usize;
+        let big_endian = named[12] != 0;
         let img_type = named[13];
         let width = u16::from_be_bytes([named[16], named[17]]) as u32;
         let height = u16::from_be_bytes([named[18], named[19]]) as u32;
@@ -136,6 +156,7 @@ impl ImagingClient {
             img_type,
             width,
             height,
+            big_endian,
             payload,
         })
     }

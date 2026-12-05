@@ -16,8 +16,10 @@ use tracing::{debug, info, warn};
 use super::auth::{discover_interop_pem, InteropKey};
 use super::rpc1::{self, RpcSession};
 
-/// Port de contrôle JSON-RPC du firmware SeeStar.
+/// Port de contrôle JSON-RPC du firmware SeeStar (téléobjectif).
 pub const CONTROL_PORT: u16 = 4700;
+/// Port de contrôle du second imageur (grand-angle, S30 / S30 Pro).
+pub const WIDE_CONTROL_PORT: u16 = 4702;
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(8);
@@ -70,15 +72,31 @@ pub struct JsonRpcClient {
 
 pub struct ConnectOptions {
     pub interop_pem: Option<PathBuf>,
+    /// Port TCP (4700 télé / 4702 grand-angle). Défaut : [`CONTROL_PORT`].
+    pub control_port: u16,
+}
+
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        Self {
+            interop_pem: None,
+            control_port: CONTROL_PORT,
+        }
+    }
 }
 
 impl JsonRpcClient {
     pub async fn connect(ip: &str) -> Result<Self, JsonRpcError> {
-        Self::connect_with(ip, ConnectOptions { interop_pem: None }).await
+        Self::connect_with(ip, ConnectOptions::default()).await
     }
 
     pub async fn connect_with(ip: &str, opts: ConnectOptions) -> Result<Self, JsonRpcError> {
-        let addr = format!("{ip}:{CONTROL_PORT}");
+        let port = if opts.control_port == 0 {
+            CONTROL_PORT
+        } else {
+            opts.control_port
+        };
+        let addr = format!("{ip}:{port}");
         let stream = TcpStream::connect(&addr)
             .await
             .map_err(|e| JsonRpcError::Unreachable(format!("{addr} — {e}")))?;
@@ -104,10 +122,13 @@ impl JsonRpcClient {
         client.negotiate_auth(opts.interop_pem.as_deref()).await?;
 
         // Claim master + identité (chiffrés si session rpc1 active).
+        // Sur 4702 (grand-angle) on évite master_cli : c’est un second imageur.
         let host = hostname_fallback();
-        let _ = client
-            .call("set_setting", Some(json!({ "master_cli": true })))
-            .await;
+        if port == CONTROL_PORT {
+            let _ = client
+                .call("set_setting", Some(json!({ "master_cli": true })))
+                .await;
+        }
         let _ = client
             .call("set_setting", Some(json!({ "cli_name": host })))
             .await;

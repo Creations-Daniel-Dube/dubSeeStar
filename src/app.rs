@@ -318,7 +318,6 @@ impl SeeStarApp {
                         self.tracking_before_landscape = self.status.tracking;
                         self.send(Command::SetTracking { on: false });
                         self.arm_landscape_duration();
-                        self.maybe_start_landscape_live();
                     }
                     self.send(Command::ProbeCameraExtras);
                 }
@@ -1511,9 +1510,9 @@ impl SeeStarApp {
             self.send(Command::SetTracking { on: false });
             self.select_wide_for_landscape();
         }
-        self.landscape_kind = LandscapeKind::Video;
+        // Pas de capture auto : l’utilisateur lance Photo ou Live explicitement.
+        self.landscape_kind = LandscapeKind::Photo;
         self.arm_landscape_duration();
-        self.maybe_start_landscape_live();
     }
 
     fn exit_landscape(&mut self) {

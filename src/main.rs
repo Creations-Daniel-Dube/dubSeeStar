@@ -81,7 +81,10 @@ fn jsonrpc_ping(ip: Option<String>) -> eframe::Result<()> {
             .or_else(|| jsonrpc::discover_interop_pem(None));
         match jsonrpc::JsonRpcClient::connect_with(
             ip.trim(),
-            jsonrpc::ConnectOptions { interop_pem: pem },
+            jsonrpc::ConnectOptions {
+                interop_pem: pem,
+                ..jsonrpc::ConnectOptions::default()
+            },
         )
         .await
         {

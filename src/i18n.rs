@@ -179,7 +179,7 @@ pub const LIVE_VIEW: &str = "Viseur temps réel";
 pub const LIVE_VIEW_START: &str = "Démarrer le viseur";
 pub const LIVE_VIEW_STOP: &str = "Arrêter le viseur";
 pub const LIVE_VIEW_HINT: &str =
-    "Flux TCP 4800 (comme l’app officielle). Arrête les poses Alpaca en boucle pendant qu’il tourne.";
+    "Télé : TCP 4800 · Grand-angle : TCP 4804 (+ JSON-RPC 4702). Suit l’optique sélectionnée. Arrête les poses Alpaca en boucle.";
 pub const LIVE_VIEW_ACTIVE: &str = "Viseur en cours";
 pub const START_SESSION: &str = "Démarrer la session";
 pub const STOP_SESSION: &str = "Arrêter la session";
@@ -205,7 +205,7 @@ pub const MOSAIC: &str = "Mosaïque";
 pub const LANDSCAPE: &str = "Paysage";
 pub const STAR_TRAIL: &str = "Filé d’étoiles";
 pub const LANDSCAPE_INTRO: &str =
-    "Viseur JSON-RPC ou poses Alpaca en boucle, clic pour centrer, autofocus. Grand-angle si dispo ; suivi stellaire coupé.";
+    "Choisissez Photo ou Live, puis lancez la prise. Clic pour centrer, autofocus. Grand-angle si dispo ; suivi stellaire coupé.";
 pub const LANDSCAPE_EXPOSURE: &str = "Temps de pose (jour)";
 pub const LANDSCAPE_PHOTO: &str = "Photo";
 pub const LANDSCAPE_VIDEO: &str = "Live";
