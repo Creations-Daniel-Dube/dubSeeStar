@@ -74,7 +74,17 @@ fn jsonrpc_ping(ip: Option<String>) -> eframe::Result<()> {
         .build()
         .expect("runtime tokio");
     rt.block_on(async move {
-        match jsonrpc::JsonRpcClient::connect(ip.trim()).await {
+        let pem = std::env::var("SEESTAR_KEY_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| jsonrpc::discover_interop_pem(None));
+        match jsonrpc::JsonRpcClient::connect_with(
+            ip.trim(),
+            jsonrpc::ConnectOptions { interop_pem: pem },
+        )
+        .await
+        {
             Ok(c) => match c.ping().await {
                 Ok(state) => {
                     println!("JSON-RPC OK sur {ip}:{}", jsonrpc::CONTROL_PORT);

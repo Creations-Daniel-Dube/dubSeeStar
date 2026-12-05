@@ -59,7 +59,14 @@ pub const ALT_UP: &str = "Plus haut";
 pub const ALT_DOWN: &str = "Plus bas";
 pub const AZ_MINUS: &str = "Azimut −";
 pub const AZ_PLUS: &str = "Azimut +";
-pub const UNPARK_HINT: &str = "Le télescope est au parc : un déverrouillage (unpark) sera envoyé avant le pointage. Si le bras ne se déploie pas, initialisez-le une fois dans l’app officielle.";
+pub const UNPARK_HINT: &str = "Le télescope est au parc : un déverrouillage (unpark) sera envoyé avant le pointage. Préférez « Ouvrir le bras » ci-dessous.";
+pub const ARM: &str = "Bras du télescope";
+pub const ARM_HINT: &str =
+    "Ouvrir = déployer à l’horizontale (obligatoire avant un pointage). Fermer = ranger au parc.";
+pub const ARM_OPEN: &str = "Ouvrir le bras";
+pub const ARM_CLOSE: &str = "Fermer le bras (parc)";
+pub const THIRD_PARTY_VOICE: &str =
+    "Le vocal « Please update the app… » est un bug / avertissement firmware quand une appli tierce est connectée (JSON-RPC). Ce n’est pas une vraie mise à jour à faire — le contrôle peut quand même marcher. Coupez le volume du SeeStar dans l’app officielle si ça agace.";
 
 pub const DURATION: &str = "Durée (s)";
 pub const LIGHT_FRAME: &str = "Pose lumière";
@@ -111,9 +118,14 @@ pub const NAV_SCREENS: &str = "Écrans";
 pub const NOT_VIA_ALPACA: &str =
     "Non disponible via Alpaca (commande réservée à l’application officielle / JSON-RPC).";
 pub const JSONRPC_REQUIRED: &str =
-    "Nécessite le canal JSON-RPC (port 4700). Fermez l’app officielle SeeStar, puis reconnectez.";
+    "Nécessite JSON-RPC authentifié (clé seestar.pem + port 4700). Voir Réglages.";
 pub const JSONRPC_OK: &str = "JSON-RPC prêt";
 pub const JSONRPC_DOWN: &str = "JSON-RPC indisponible";
+pub const INTEROP_PEM: &str = "Clé interop JSON-RPC";
+pub const INTEROP_PEM_HINT: &str =
+    "Firmware ≥ 7.18 : fichier seestar.pem (RSA). Auto : %USERPROFILE%\\.seestarpy\\seestar.pem ou SEESTAR_KEY_PATH.";
+pub const INTEROP_PEM_BROWSE: &str = "Choisir le .pem";
+pub const SAVE_SETTINGS: &str = "Enregistrer";
 
 pub const DURATION_FROM_SETTINGS: &str =
     "La même durée est mémorisée dans Réglages. Entre 1 ms et 30 s.";
@@ -138,7 +150,6 @@ pub const SAVE_DIR_HINT: &str =
     "Les JPEG d’aperçu et de session y sont écrits (bouton Enregistrer ou session auto).";
 pub const SAVE_DIR_BROWSE: &str = "Choisir un dossier";
 pub const SAVE_PREVIEW: &str = "Enregistrer l’aperçu";
-pub const PARK: &str = "Mettre au parc";
 pub const SYNC_MOUNT: &str = "Sync monture (Stellarium → SeeStar)";
 pub const SYNC_STELLARIUM: &str = "Aligner Stellarium sur la monture";
 

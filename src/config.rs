@@ -33,6 +33,9 @@ pub struct Config {
     /// Fermer Stellarium à la sortie de dubSeeStar (si on l’a lancé).
     #[serde(default = "default_true")]
     pub stellarium_close_on_exit: bool,
+    /// Chemin vers la clé RSA d’interop JSON-RPC (seestar.pem). Vide = auto-découverte.
+    #[serde(default)]
+    pub interop_pem: String,
 }
 
 fn default_stellarium_port() -> u16 {
@@ -60,6 +63,7 @@ impl Default for Config {
             stellarium_port: default_stellarium_port(),
             stellarium_autostart: true,
             stellarium_close_on_exit: true,
+            interop_pem: String::new(),
         }
     }
 }

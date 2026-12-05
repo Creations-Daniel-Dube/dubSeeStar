@@ -604,7 +604,18 @@ impl SeeStarApp {
                 self.ip = ip.clone();
                 self.port = port.to_string();
                 self.banner = Banner::Connecting;
-                self.send(Command::Connect { ip, port });
+                self.send(Command::Connect {
+                    ip,
+                    port,
+                    interop_pem: {
+                        let p = self.config.interop_pem.trim();
+                        if p.is_empty() {
+                            None
+                        } else {
+                            Some(p.to_string())
+                        }
+                    },
+                });
             }
             Err(err) => {
                 self.banner = Banner::HttpError;
@@ -909,12 +920,26 @@ impl SeeStarApp {
             ));
             if self.jsonrpc_ok {
                 ui.label(RichText::new(i18n::JSONRPC_OK).color(Color32::from_rgb(0x2e, 0x7d, 0x32)));
+                ui.weak(i18n::THIRD_PARTY_VOICE);
             } else {
                 ui.label(RichText::new(i18n::JSONRPC_DOWN).color(CONTROL));
                 if !self.jsonrpc_detail.is_empty() {
                     ui.weak(&self.jsonrpc_detail);
                 }
             }
+            ui.add_space(6.0);
+            ui.heading(i18n::ARM);
+            ui.weak(i18n::ARM_HINT);
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(self.connected, |ui| {
+                    if ui.button(i18n::ARM_OPEN).clicked() {
+                        self.send(Command::OpenArm);
+                    }
+                    if ui.button(i18n::ARM_CLOSE).clicked() {
+                        self.send(Command::CloseArm);
+                    }
+                });
+            });
         } else {
             ui.weak("Hors connexion.");
         }
@@ -1075,6 +1100,28 @@ impl SeeStarApp {
         }
         ui.add_space(8.0);
         ui.separator();
+        ui.heading(i18n::INTEROP_PEM);
+        ui.weak(i18n::INTEROP_PEM_HINT);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.config.interop_pem)
+                .desired_width(ui.available_width().min(320.0)),
+        );
+        ui.horizontal(|ui| {
+            if ui.button(i18n::INTEROP_PEM_BROWSE).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("PEM", &["pem", "key"])
+                    .pick_file()
+                {
+                    self.config.interop_pem = path.display().to_string();
+                    self.persist();
+                }
+            }
+            if ui.button(i18n::SAVE_SETTINGS).clicked() {
+                self.persist();
+            }
+        });
+        ui.add_space(8.0);
+        ui.separator();
         ui.heading(i18n::DEW_HEATER);
         ui.weak(i18n::DEW_HEATER_HINT);
         ui.label(if self.dew_heater_on {
@@ -1120,9 +1167,15 @@ impl SeeStarApp {
         });
         if self.connected {
             ui.separator();
-            if ui.button(i18n::PARK).clicked() {
-                self.send(Command::Park);
-            }
+            ui.heading(i18n::ARM);
+            ui.horizontal(|ui| {
+                if ui.button(i18n::ARM_OPEN).clicked() {
+                    self.send(Command::OpenArm);
+                }
+                if ui.button(i18n::ARM_CLOSE).clicked() {
+                    self.send(Command::CloseArm);
+                }
+            });
             if let Some(g) = self.camera_extras.gain {
                 kv(ui, i18n::CAMERA_GAIN, g.to_string());
             }

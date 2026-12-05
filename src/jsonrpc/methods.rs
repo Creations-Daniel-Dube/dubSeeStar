@@ -39,11 +39,9 @@ pub const APP_DEW_HEATER_POWER: i32 = 90;
 impl JsonRpcClient {
     pub async fn set_dew_heater(&self, on: bool) -> Result<(), JsonRpcError> {
         let power = if on { APP_DEW_HEATER_POWER } else { 0 };
-        self.call(
-            "set_setting",
-            Some(json!({ "heater_enable": on })),
-        )
-        .await?;
+        // La sortie hardware est pi_output_set2 (ce que l’app envoie vraiment).
+        // set_setting(heater_enable) est best-effort : certains firmwares
+        // le refusent ou ne répondent pas.
         self.call(
             "pi_output_set2",
             Some(json!({
@@ -51,6 +49,9 @@ impl JsonRpcClient {
             })),
         )
         .await?;
+        let _ = self
+            .call("set_setting", Some(json!({ "heater_enable": on })))
+            .await;
         Ok(())
     }
 
@@ -63,17 +64,18 @@ impl JsonRpcClient {
     }
 
     pub async fn set_filter(&self, pos: FilterPosition) -> Result<(), JsonRpcError> {
-        // Params positionnels : tableau d’un entier (style firmware SeeStar).
+        // Essai tableau positionnel, puis entier nu.
         match self
             .call("set_wheel_position", Some(json!([pos as u8])))
             .await
         {
             Ok(_) => Ok(()),
-            Err(_) => {
+            Err(JsonRpcError::Device { .. }) | Err(JsonRpcError::Protocol(_)) => {
                 self.call("set_wheel_position", Some(json!(pos as u8)))
                     .await?;
                 Ok(())
             }
+            Err(err) => Err(err),
         }
     }
 
@@ -96,6 +98,29 @@ impl JsonRpcClient {
 
     pub async fn stop_view(&self) -> Result<(), JsonRpcError> {
         let _ = self.call("iscope_stop_view", None).await;
+        Ok(())
+    }
+
+    /// Déploie le bras (position horizontale). Obligatoire avant un GOTO depuis le parc.
+    pub async fn open_arm(&self) -> Result<(), JsonRpcError> {
+        self.call("scope_move_to_horizon", None).await?;
+        Ok(())
+    }
+
+    /// Range le bras (parc). `eq_mode` : None = mode courant.
+    pub async fn close_arm(&self, eq_mode: Option<bool>) -> Result<(), JsonRpcError> {
+        let params = match eq_mode {
+            Some(equ) => Some(json!({ "equ_mode": equ })),
+            None => None,
+        };
+        self.call("scope_park", params).await?;
+        Ok(())
+    }
+
+    /// Coupe les bips / voix du firmware (`beep_volume: close`).
+    pub async fn mute_beeps(&self) -> Result<(), JsonRpcError> {
+        self.call("set_setting", Some(json!({ "beep_volume": "close" })))
+            .await?;
         Ok(())
     }
 }

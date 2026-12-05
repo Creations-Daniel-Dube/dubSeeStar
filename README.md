@@ -5,7 +5,7 @@ Client bureau **Rust** pour piloter un **ZWO SeeStar S30 Pro**.
 - **ASCOM Alpaca** (port **32323**) : monture, caméras, focusers, poses, aperçu
 - **JSON-RPC** (port **4700**) + flux image (**4800**) : antibuée, filtre Dual-Band, viseur temps réel
 
-Windows en premier, même code compilable sous Ubuntu. Pas de CUDA, pas de clé extraite de l’APK, pas de dépendance GPL : client JSON-RPC maison inspiré des protocoles documentés publiquement.
+Windows en premier, même code compilable sous Ubuntu. Pas de CUDA, pas de dépendance GPL : client JSON-RPC maison. Sur firmware **≥ 7.18**, le port 4700 exige une **clé RSA d’interop** (`seestar.pem`) fournie par vous — dubSeeStar ne la bundle pas.
 
 ## Lancer l’application
 
@@ -42,7 +42,21 @@ cargo run
 4. **Quittez complètement l’app officielle** — elle monopolise souvent le port **4700** (une seule session « maître »).
 5. Dans dubSeeStar : **Rechercher sur le réseau**, ou saisissez l’IP puis **Connecter**.
 
-Le serveur Alpaca écoute le port **32323**. Après connexion Alpaca, dubSeeStar ouvre aussi le **JSON-RPC :4700** pour antibuée / Dual-Band / viseur. Si 4700 refuse, l’interface affiche **JSON-RPC indisponible** (Alpaca peut rester utilisable).
+Le serveur Alpaca écoute le port **32323**. Après connexion Alpaca, dubSeeStar ouvre aussi le **JSON-RPC :4700** (handshake `get_verify_str` → signature PEM → `verify_client`) pour antibuée / Dual-Band / viseur.
+
+### Clé interop (`seestar.pem`) — obligatoire sur firmware récent
+
+Sans cette clé, le TCP 4700 s’ouvre, des événements `PiStatus` arrivent, mais **aucune commande** (même `get_device_state`) n’est acquittée. Fermer l’app tablette ne suffit pas.
+
+1. Obtenez un fichier `seestar.pem` (clé privée RSA d’interop — même approche que seestar_alp / seestarpy ; extraction depuis l’APK officielle que vous possédez, ou copie depuis une install seestar_alp déjà configurée).
+2. Placez-le dans l’un de ces emplacements :
+   - `%USERPROFILE%\.seestarpy\seestar.pem`
+   - `%APPDATA%\offroy\dubSeeStar\seestar.pem`
+   - ou indiquez le chemin dans **Réglages → Clé interop JSON-RPC**
+   - ou variable d’environnement `SEESTAR_KEY_PATH`
+3. Reconnectez dans dubSeeStar — le journal doit afficher **JSON-RPC authentifié**.
+
+Diagnostic : `cargo run --release -- --jsonrpc-ping 192.168.x.x`
 
 La découverte UDP (**32227**) est souvent silencieuse sur S30 Pro : **Rechercher sur le réseau** envoie aussi une sonde `10.0.0.1:32323` et un balayage HTTP des /24 IPv4 de ce PC (`/management/v1/configureddevices`). L’IP manuelle reste disponible.
 

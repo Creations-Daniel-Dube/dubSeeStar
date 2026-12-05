@@ -11,7 +11,7 @@ use crate::alpaca::{
     FocuserStatus, PreviewFrame, TelescopeStatus,
 };
 use crate::imaging::{frame_to_preview, ImagingClient, ImagingError};
-use crate::jsonrpc::{FilterPosition, JsonRpcClient, JsonRpcError};
+use crate::jsonrpc::{ConnectOptions, FilterPosition, JsonRpcClient, JsonRpcError};
 use crate::stellarium::{
     self, SkyObject, StellariumClient, StellariumError, StellariumState, DEFAULT_PORT,
 };
@@ -19,14 +19,22 @@ use crate::stellarium::{
 #[derive(Debug)]
 pub enum Command {
     Scan { extra_ip: Option<String> },
-    Connect { ip: String, port: u16 },
+    Connect {
+        ip: String,
+        port: u16,
+        /// Chemin optionnel vers seestar.pem (auth firmware ≥ 7.18).
+        interop_pem: Option<String>,
+    },
     Disconnect,
     Goto { ra_hours: f64, dec_deg: f64 },
     Jog { axis: i32, degrees: f64 },
     /// Déplacement alt-az combiné (ex. clic sur l’aperçu).
     JogAltAz { az_deg: f64, alt_deg: f64 },
     AbortSlew,
-    Park,
+    /// Déploie le bras (JSON-RPC `scope_move_to_horizon`, sinon Alpaca unpark).
+    OpenArm,
+    /// Range le bras (JSON-RPC `scope_park`, sinon Alpaca park).
+    CloseArm,
     SyncCoords { ra_hours: f64, dec_deg: f64 },
     StartExposure {
         duration_s: f64,
@@ -144,7 +152,11 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                         }
                         let _ = evt.send(Event::ScanFinished { devices });
                     }
-                    Command::Connect { ip, port } => {
+                    Command::Connect {
+                        ip,
+                        port,
+                        interop_pem,
+                    } => {
                         let _ = evt.send(Event::Connecting { ip: ip.clone(), port });
                         match AlpacaClient::new(&ip, port) {
                             Ok(c) => match c.connect_devices().await {
@@ -206,7 +218,13 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                         )));
                                     }
                                     client = Some(c);
-                                    attach_jsonrpc(&ip, &mut jsonrpc, &evt).await;
+                                    attach_jsonrpc(
+                                        &ip,
+                                        interop_pem.as_deref(),
+                                        &mut jsonrpc,
+                                        &evt,
+                                    )
+                                    .await;
                                 }
                                 Err(err) => {
                                     emit_connect_fail(&evt, &err);
@@ -310,14 +328,60 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             }
                         }
                     }
-                    Command::Park => {
+                    Command::CloseArm => {
+                        if let Some(rpc) = jsonrpc.as_ref() {
+                            match rpc.close_arm(None).await {
+                                Ok(()) => {
+                                    let _ = evt.send(Event::Info(
+                                        "Fermeture du bras (parc) demandée.".into(),
+                                    ));
+                                    let _ = evt.send(Event::Slewing { active: true });
+                                    continue;
+                                }
+                                Err(err) => {
+                                    let _ = evt.send(Event::Info(format!(
+                                        "JSON-RPC parc : {err} — essai Alpaca…"
+                                    )));
+                                }
+                            }
+                        }
                         let Some(c) = client.as_ref() else {
-                            let _ = evt.send(Event::HttpError("Pas de connexion Alpaca.".into()));
+                            let _ = evt.send(Event::HttpError("Pas de connexion.".into()));
                             continue;
                         };
                         match c.park().await {
                             Ok(()) => {
-                                let _ = evt.send(Event::Info("Parc demandé.".into()));
+                                let _ = evt.send(Event::Info("Parc demandé (Alpaca).".into()));
+                            }
+                            Err(err) => emit_cmd_fail(&evt, err),
+                        }
+                    }
+                    Command::OpenArm => {
+                        if let Some(rpc) = jsonrpc.as_ref() {
+                            match rpc.open_arm().await {
+                                Ok(()) => {
+                                    let _ = evt.send(Event::Info(
+                                        "Ouverture du bras (horizon) demandée.".into(),
+                                    ));
+                                    let _ = evt.send(Event::Slewing { active: true });
+                                    continue;
+                                }
+                                Err(err) => {
+                                    let _ = evt.send(Event::Info(format!(
+                                        "JSON-RPC ouverture : {err} — essai Alpaca unpark…"
+                                    )));
+                                }
+                            }
+                        }
+                        let Some(c) = client.as_ref() else {
+                            let _ = evt.send(Event::HttpError("Pas de connexion.".into()));
+                            continue;
+                        };
+                        match c.unpark().await {
+                            Ok(()) => {
+                                let _ = evt.send(Event::Info(
+                                    "Déverrouillage (unpark) demandé (Alpaca).".into(),
+                                ));
                             }
                             Err(err) => emit_cmd_fail(&evt, err),
                         }
@@ -1541,24 +1605,42 @@ struct LiveViewTask {
 
 async fn attach_jsonrpc(
     ip: &str,
+    interop_pem: Option<&str>,
     jsonrpc: &mut Option<JsonRpcClient>,
     evt: &Sender<Event>,
 ) {
     *jsonrpc = None;
-    match JsonRpcClient::connect(ip).await {
+    let pem = interop_pem
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    match JsonRpcClient::connect_with(ip, ConnectOptions { interop_pem: pem }).await {
         Ok(rpc) => {
             let heater = rpc.get_dew_heater().await.unwrap_or(false);
             let filter = rpc.get_filter().await.ok();
+            // Réduit les vocaux « update the app » / bips (best-effort).
+            match rpc.mute_beeps().await {
+                Ok(()) => {
+                    let _ = evt.send(Event::Info(
+                        "Volume firmware coupé (beep_volume=close).".into(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = evt.send(Event::Info(format!(
+                        "Impossible de couper le volume firmware : {err}"
+                    )));
+                }
+            }
             let _ = evt.send(Event::JsonRpcReady {
                 ok: true,
-                detail: format!("JSON-RPC :{} OK", crate::jsonrpc::CONTROL_PORT),
+                detail: format!("JSON-RPC :{} OK (auth ok)", crate::jsonrpc::CONTROL_PORT),
             });
             let _ = evt.send(Event::DewHeater { on: heater });
             if let Some(pos) = filter {
                 let _ = evt.send(Event::FilterPosition { pos: pos as u8 });
             }
             let _ = evt.send(Event::Info(
-                "Canal JSON-RPC (4700) prêt — antibuée, Dual-Band, viseur.".into(),
+                "Canal JSON-RPC (4700) authentifié — antibuée, Dual-Band, viseur.".into(),
             ));
             *jsonrpc = Some(rpc);
         }
