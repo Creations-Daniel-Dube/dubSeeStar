@@ -1,0 +1,119 @@
+use serde_json::{json, Value};
+
+use super::client::{JsonRpcClient, JsonRpcError};
+
+/// Position de la roue à filtres SeeStar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FilterPosition {
+    /// Obturateur / dark.
+    Dark = 0,
+    /// IR-cut (ouvert, large bande).
+    IrCut = 1,
+    /// Dual-Band / LP (Ha + OIII).
+    DualBand = 2,
+}
+
+impl FilterPosition {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Dark),
+            1 => Some(Self::IrCut),
+            2 => Some(Self::DualBand),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::IrCut => "IR-cut",
+            Self::DualBand => "Dual-Band",
+        }
+    }
+}
+
+/// Puissance envoyée par l’app officielle quand l’antibuée est allumée.
+pub const APP_DEW_HEATER_POWER: i32 = 90;
+
+impl JsonRpcClient {
+    pub async fn set_dew_heater(&self, on: bool) -> Result<(), JsonRpcError> {
+        let power = if on { APP_DEW_HEATER_POWER } else { 0 };
+        self.call(
+            "set_setting",
+            Some(json!({ "heater_enable": on })),
+        )
+        .await?;
+        self.call(
+            "pi_output_set2",
+            Some(json!({
+                "heater": { "state": on, "value": power }
+            })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_dew_heater(&self) -> Result<bool, JsonRpcError> {
+        let result = self.call("get_setting", None).await?;
+        Ok(result
+            .get("heater_enable")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+
+    pub async fn set_filter(&self, pos: FilterPosition) -> Result<(), JsonRpcError> {
+        // Params positionnels : tableau d’un entier (style firmware SeeStar).
+        match self
+            .call("set_wheel_position", Some(json!([pos as u8])))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                self.call("set_wheel_position", Some(json!(pos as u8)))
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn get_filter(&self) -> Result<FilterPosition, JsonRpcError> {
+        let result = self.call("get_wheel_position", None).await?;
+        let pos = extract_wheel_pos(&result).ok_or_else(|| {
+            JsonRpcError::Protocol(format!("position filtre illisible : {result}"))
+        })?;
+        FilterPosition::from_u8(pos).ok_or_else(|| {
+            JsonRpcError::Protocol(format!("position filtre inconnue : {pos}"))
+        })
+    }
+
+    /// Démarre une vue firmware (nécessaire avant le flux 4800).
+    pub async fn start_view(&self, mode: &str) -> Result<(), JsonRpcError> {
+        self.call("iscope_start_view", Some(json!({ "mode": mode })))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn stop_view(&self) -> Result<(), JsonRpcError> {
+        let _ = self.call("iscope_stop_view", None).await;
+        Ok(())
+    }
+}
+
+fn extract_wheel_pos(result: &Value) -> Option<u8> {
+    if let Some(n) = result.as_u64() {
+        return u8::try_from(n).ok();
+    }
+    if let Some(n) = result.as_i64() {
+        return u8::try_from(n).ok();
+    }
+    if let Some(arr) = result.as_array() {
+        if let Some(n) = arr.first().and_then(|v| v.as_u64()) {
+            return u8::try_from(n).ok();
+        }
+    }
+    result
+        .get("position")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u8::try_from(n).ok())
+}

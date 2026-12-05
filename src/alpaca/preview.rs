@@ -1,6 +1,8 @@
 //! Aperçu JPEG ou ImageBytes Alpaca — jamais le JSON `imagearray` (trop lourd).
 
-use image::RgbImage;
+use std::path::Path;
+
+use image::{RgbImage, RgbaImage};
 
 use super::types::AlpacaError;
 
@@ -8,6 +10,8 @@ use super::types::AlpacaError;
 pub enum PreviewSource {
     Jpeg,
     ImageBytes,
+    /// Flux JSON-RPC / TCP 4800 (viseur temps réel).
+    Live,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +80,43 @@ fn decode_jpeg(bytes: &[u8]) -> Result<PreviewFrame, AlpacaError> {
         height: resized.1,
         rgba: resized.2,
         source: PreviewSource::Jpeg,
+    })
+}
+
+/// Bayer 16-bit little-endian (flux TCP 4800 `begin_streaming`, img_type=1).
+pub fn decode_live_bayer_u16(
+    width: u32,
+    height: u32,
+    payload: &[u8],
+) -> Result<PreviewFrame, AlpacaError> {
+    if width == 0 || height == 0 {
+        return Err(AlpacaError::Preview(
+            "Trame live sans dimensions (ack ?).".into(),
+        ));
+    }
+    let expected = width as usize * height as usize * 2;
+    if payload.len() < expected {
+        return Err(AlpacaError::Preview(format!(
+            "Trame Bayer tronquée ({}/{} octets).",
+            payload.len(),
+            expected
+        )));
+    }
+    let samples: Vec<f32> = payload[..expected]
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]) as f32)
+        .collect();
+    // Même phase que le SeeStar sur ImageBytes Alpaca (GRBG).
+    let phase = BayerPhase {
+        offset_x: 1,
+        offset_y: 0,
+    };
+    let (w, h, rgba) = debayer_preview(width as usize, height as usize, &samples, phase);
+    Ok(PreviewFrame {
+        width: w,
+        height: h,
+        rgba,
+        source: PreviewSource::Live,
     })
 }
 
@@ -497,6 +538,16 @@ fn downscale_rgba(width: u32, height: u32, rgba: &[u8]) -> (u32, u32, Vec<u8>) {
         .flat_map(|p| [p[0], p[1], p[2], 255])
         .collect();
     (nw, nh, out)
+}
+
+/// Enregistre l’aperçu RGBA en JPEG sur disque.
+pub fn save_preview_jpeg(frame: &PreviewFrame, path: &Path) -> Result<(), AlpacaError> {
+    let img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone()).ok_or_else(
+        || AlpacaError::Preview("Buffer d’aperçu invalide pour la sauvegarde.".into()),
+    )?;
+    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+    rgb.save_with_format(path, image::ImageFormat::Jpeg)
+        .map_err(|e| AlpacaError::Preview(format!("Écriture JPEG : {e}")))
 }
 
 /// Variance du laplacien sur la luminance. Une image nette score plus haut qu’un aplat.

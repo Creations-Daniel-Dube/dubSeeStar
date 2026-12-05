@@ -2,6 +2,9 @@ mod alpaca;
 mod app;
 mod config;
 mod i18n;
+mod imaging;
+mod jsonrpc;
+mod stellarium;
 mod worker;
 
 fn main() -> eframe::Result<()> {
@@ -16,6 +19,10 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--scan-once") {
         let extra = args.into_iter().find(|a| a != "--scan-once");
         return scan_once(extra);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--jsonrpc-ping") {
+        let ip = args.get(pos + 1).cloned();
+        return jsonrpc_ping(ip);
     }
 
     let config = config::Config::load();
@@ -54,6 +61,37 @@ fn main() -> eframe::Result<()> {
 fn load_icon() -> egui::IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../images/dubSeeStar.png"))
         .expect("icône PNG de l'application")
+}
+
+/// Sonde TCP 4700 sans fenêtre — valide le JSON-RPC sur le S30 Pro.
+fn jsonrpc_ping(ip: Option<String>) -> eframe::Result<()> {
+    let Some(ip) = ip.filter(|s| !s.trim().is_empty()) else {
+        eprintln!("Usage : dub-seestar --jsonrpc-ping <IP>");
+        std::process::exit(2);
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime tokio");
+    rt.block_on(async move {
+        match jsonrpc::JsonRpcClient::connect(ip.trim()).await {
+            Ok(c) => match c.ping().await {
+                Ok(state) => {
+                    println!("JSON-RPC OK sur {ip}:{}", jsonrpc::CONTROL_PORT);
+                    println!("{state}");
+                }
+                Err(e) => {
+                    eprintln!("Connecté mais ping échoué : {e}");
+                    std::process::exit(1);
+                }
+            },
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    });
+    Ok(())
 }
 
 /// Découverte réseau sans fenêtre — pour vérifier la recherche sans bloquer l’UI.

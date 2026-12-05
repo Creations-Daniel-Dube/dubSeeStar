@@ -11,7 +11,7 @@ pub struct Config {
     pub last_exposure_s: f64,
     #[serde(default = "default_focus_step")]
     pub last_focus_step: i32,
-    /// Chemin saisi dans Réglages. Aucune image n’y est écrite pour l’instant.
+    /// Dossier où écrire les JPEG d’aperçu / de session.
     #[serde(default)]
     pub last_save_dir: String,
     #[serde(default = "default_altaz_step")]
@@ -22,6 +22,25 @@ pub struct Config {
     /// Pose d’une image de la vidéo de jour, en secondes.
     #[serde(default = "default_landscape_video")]
     pub landscape_video_s: f64,
+    /// Chemin vers stellarium.exe (vide = détection automatique).
+    #[serde(default)]
+    pub stellarium_path: String,
+    #[serde(default = "default_stellarium_port")]
+    pub stellarium_port: u16,
+    /// Lancer / joindre Stellarium au démarrage de dubSeeStar.
+    #[serde(default = "default_true")]
+    pub stellarium_autostart: bool,
+    /// Fermer Stellarium à la sortie de dubSeeStar (si on l’a lancé).
+    #[serde(default = "default_true")]
+    pub stellarium_close_on_exit: bool,
+}
+
+fn default_stellarium_port() -> u16 {
+    8090
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -37,6 +56,10 @@ impl Default for Config {
             last_altaz_step: default_altaz_step(),
             landscape_photo_s: default_landscape_photo(),
             landscape_video_s: default_landscape_video(),
+            stellarium_path: String::new(),
+            stellarium_port: default_stellarium_port(),
+            stellarium_autostart: true,
+            stellarium_close_on_exit: true,
         }
     }
 }

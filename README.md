@@ -1,8 +1,11 @@
 # dubSeeStar
 
-Client bureau **Rust** pour piloter un **ZWO SeeStar S30 Pro** via l’API **ASCOM Alpaca** du firmware (port **32323**).
+Client bureau **Rust** pour piloter un **ZWO SeeStar S30 Pro**.
 
-Windows en premier, même code compilable sous Ubuntu. Pas de CUDA, pas de TCP 4700, pas de clé extraite de l’APK : uniquement Alpaca officiel.
+- **ASCOM Alpaca** (port **32323**) : monture, caméras, focusers, poses, aperçu
+- **JSON-RPC** (port **4700**) + flux image (**4800**) : antibuée, filtre Dual-Band, viseur temps réel
+
+Windows en premier, même code compilable sous Ubuntu. Pas de CUDA, pas de clé extraite de l’APK, pas de dépendance GPL : client JSON-RPC maison inspiré des protocoles documentés publiquement.
 
 ## Lancer l’application
 
@@ -29,33 +32,50 @@ cd /chemin/vers/dubSeeStar
 cargo run
 ```
 
-## Activer Alpaca sur le S30 Pro
+## Activer Alpaca et libérer le JSON-RPC
 
 1. Allumez le SeeStar et joignez-le en Wi‑Fi :
    - **Mode station** : même réseau maison que le PC (IP DHCP, ex. `192.168.x.x`)
    - **Mode hotspot** : le télescope est en général à **`10.0.0.1`**
 2. Ouvrez l’**application officielle SeeStar** (tablette / téléphone).
 3. Allez dans **Moi → Gestion de l’appareil → Fonctions d’assistance → Alpaca** et **activez Alpaca**.
-4. **Quittez l’app officielle** (ou libérez le contrôle) pour éviter un conflit avec le PC.
+4. **Quittez complètement l’app officielle** — elle monopolise souvent le port **4700** (une seule session « maître »).
 5. Dans dubSeeStar : **Rechercher sur le réseau**, ou saisissez l’IP puis **Connecter**.
 
-Le serveur Alpaca écoute le port **32323**. La découverte UDP (**32227**) est souvent silencieuse sur S30 Pro : **Rechercher sur le réseau** envoie aussi une sonde `10.0.0.1:32323` et un balayage HTTP des /24 IPv4 de ce PC (`/management/v1/configureddevices`). L’IP manuelle reste disponible.
+Le serveur Alpaca écoute le port **32323**. Après connexion Alpaca, dubSeeStar ouvre aussi le **JSON-RPC :4700** pour antibuée / Dual-Band / viseur. Si 4700 refuse, l’interface affiche **JSON-RPC indisponible** (Alpaca peut rester utilisable).
 
-Sans fenêtre (diagnostic) : `cargo run -- --scan-once`
+La découverte UDP (**32227**) est souvent silencieuse sur S30 Pro : **Rechercher sur le réseau** envoie aussi une sonde `10.0.0.1:32323` et un balayage HTTP des /24 IPv4 de ce PC (`/management/v1/configureddevices`). L’IP manuelle reste disponible.
 
-Si le port 32323 refuse la connexion, l’application affiche un état **Alpaca désactivé** avec ces mêmes instructions.
+Sans fenêtre (diagnostic) :
+
+```bat
+cargo run -- --scan-once
+cargo run -- --jsonrpc-ping 10.0.0.1
+```
+
+Si le port 32323 refuse la connexion, l’application affiche un état **Alpaca désactivé** avec les instructions d’activation.
 
 ## Fonctions de cette version
 
 - Découverte LAN : UDP 32227 (toutes les interfaces IPv4) + sonde `10.0.0.1:32323` + balayage /24 + IP manuelle
 - Connexion `telescope/0`, `camera/0` (télé) et `camera/1` (grand-angle) s’il existe ; focusers 0/1 couplés à la même optique
-- Pointage : `unpark` si besoin, `slewtocoordinatesasync`, `abortslew`
-- Mise au point : pas rentrer/sortir (`move`), position, `ismoving`, `halt` ; pose courte ensuite pour rafraîchir l’aperçu (pas de viseur temps réel Alpaca)
-- Pose : `startexposure` / `stopexposure`
-- Aperçu JPEG ou ImageBytes Alpaca ; sinon message d’absence / d’erreur (pas de JSON `imagearray` de 8 MP)
-- Statut : AD/Déc, alt/az, pointage, suivi, au parc, température du capteur
+- Pointage : `unpark` si besoin, `slewtocoordinatesasync`, `abortslew`, `park`, sync coordonnées
+- Mise au point : pas rentrer/sortir (`move`), position, `ismoving`, `halt` ; autofocus contraste ; pose courte ou viseur pour juger
+- Pose : `startexposure` / `stopexposure` ; sessions en boucle ; sauvegarde JPEG
+- Aperçu JPEG ou ImageBytes Alpaca ; clic pour centrage alt-az (FOV S30 Pro 4,6° / 63°)
+- **JSON-RPC 4700** : antibuée (`pi_output_set2`), filtre Dual-Band (`set_wheel_position` 2), démarrage de vue
+- **Viseur temps réel** : flux binaire TCP **4800** (`begin_streaming`) après `iscope_start_view` — pas de RTSP dans cette version
+- **Stellarium** : lancement auto, Remote Control (`:8090`), objet sélectionné → GOTO, sync vue
+- Modes **Ciel profond** / **Planétaire** (Soleil/Lune) / **Paysage**
+- Statut : AD/Déc, alt/az, pointage, suivi, au parc, température / gain / binning si exposés
 
-Hors périmètre : mosaïque, JSON-RPC 4700, CUDA, multi-télescope, compte utilisateur.
+Hors périmètre pour l’instant : mosaïque, filé d’étoiles, RTSP 4554/4555, stacking firmware avancé, CUDA, multi-télescope.
+
+### Stellarium
+
+1. Installez Stellarium et activez le plugin **Remote Control** (Auto-start recommandé — dubSeeStar peut aussi le forcer dans `config.ini`).
+2. Au démarrage, dubSeeStar tente de lancer Stellarium et de joindre `http://127.0.0.1:8090`.
+3. Sélectionnez un objet dans Stellarium, puis **Pointer l’objet Stellarium** dans Ciel profond / Planétaire.
 
 La dernière IP / port / coordonnées sont mémorisés dans le dossier de config utilisateur (`%APPDATA%\offroy\dubSeeStar` sous Windows).
 
@@ -66,7 +86,7 @@ La dernière IP / port / coordonnées sont mémorisés dans le dossier de config
 | Vide | Aucune recherche lancée ; IP manuelle disponible |
 | Analyse | UDP 32227 + sonde hotspot + balayage /24 |
 | Introuvable | Rien n’a répondu ; vérifiez Wi‑Fi, alimentation, Alpaca |
-| Connecté | `telescope/0` + `camera/0` OK |
+| Connecté | `telescope/0` + `camera/0` OK (JSON-RPC peut suivre) |
 | Pointage | Slew en cours |
 | Pose | Exposition en cours |
 | Erreur HTTP | Réponse Alpaca ou HTTP en échec |

@@ -305,6 +305,44 @@ impl AlpacaClient {
         self.put("telescope/0/unpark", &[]).await
     }
 
+    pub async fn park(&self) -> Result<(), AlpacaError> {
+        self.put("telescope/0/park", &[]).await
+    }
+
+    pub async fn sync_to_coordinates(
+        &self,
+        ra_hours: f64,
+        dec_deg: f64,
+    ) -> Result<(), AlpacaError> {
+        self.put(
+            "telescope/0/synctocoordinates",
+            &[
+                ("RightAscension", format!("{ra_hours:.8}")),
+                ("Declination", format!("{dec_deg:.8}")),
+            ],
+        )
+        .await
+    }
+
+    /// Taux MoveAxis (deg/s) retenu pour les jogs — borne prudente SeeStar.
+    pub fn axis_max_rate(&self, _axis: i32) -> f64 {
+        2.0
+    }
+
+    pub async fn probe_camera_extras(&self, camera: u8) -> CameraExtras {
+        let cam = camera.min(1);
+        CameraExtras {
+            gain: self.get_i32(&camera_path(cam, "gain")).await.ok(),
+            binx: self.get_i32(&camera_path(cam, "binx")).await.ok(),
+            biny: self.get_i32(&camera_path(cam, "biny")).await.ok(),
+            cooler_on: self.get_bool(&camera_path(cam, "cooleron")).await.ok(),
+            set_ccd_temp: self
+                .get_f64(&camera_path(cam, "setccdtemperature"))
+                .await
+                .ok(),
+        }
+    }
+
     pub async fn set_tracking(&self, on: bool) -> Result<(), AlpacaError> {
         self.put_bool("telescope/0/tracking", "Tracking", on).await
     }
@@ -543,6 +581,16 @@ pub fn classify_connect_error(err: &AlpacaError) -> ConnectKind {
 pub enum ConnectKind {
     AlpacaOffOrOffline,
     Http,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CameraExtras {
+    pub gain: Option<i32>,
+    pub binx: Option<i32>,
+    pub biny: Option<i32>,
+    pub cooler_on: Option<bool>,
+    #[allow(dead_code)]
+    pub set_ccd_temp: Option<f64>,
 }
 
 fn focuser_path(index: u8, method: &str) -> String {

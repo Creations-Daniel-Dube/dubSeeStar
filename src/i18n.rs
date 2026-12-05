@@ -96,7 +96,7 @@ pub const FOCUS_MISSING: &str =
 pub const FOCUS_DISCONNECTED: &str = "Connectez le télescope pour commander la mise au point.";
 pub const FOCUS_POS_UNKNOWN: &str = "Le firmware ne fournit pas la position.";
 pub const FOCUS_HINT: &str =
-    "Réglage manuel. Après chaque pas, une pose courte met à jour l’aperçu (Alpaca n’offre pas de viseur temps réel).";
+    "Réglage manuel. Utilisez le viseur temps réel (JSON-RPC) ou une pose courte Alpaca pour juger la mise au point.";
 pub const FOCUS_RELATIVE: &str = "Focuser relatif : chaque pas s’ajoute à la position courante.";
 pub const FOCUS_MAX: &str = "Course max";
 
@@ -108,7 +108,12 @@ pub const PAGE_PLANETARY: &str = "Planétaire";
 pub const PAGE_OTHER: &str = "Autres";
 pub const NAV_SCREENS: &str = "Écrans";
 
-pub const COMING_SOON: &str = "Fonction à venir…";
+pub const NOT_VIA_ALPACA: &str =
+    "Non disponible via Alpaca (commande réservée à l’application officielle / JSON-RPC).";
+pub const JSONRPC_REQUIRED: &str =
+    "Nécessite le canal JSON-RPC (port 4700). Fermez l’app officielle SeeStar, puis reconnectez.";
+pub const JSONRPC_OK: &str = "JSON-RPC prêt";
+pub const JSONRPC_DOWN: &str = "JSON-RPC indisponible";
 
 pub const DURATION_FROM_SETTINGS: &str =
     "La même durée est mémorisée dans Réglages. Entre 1 ms et 30 s.";
@@ -121,59 +126,97 @@ pub const TRIALS_INTRO: &str =
 
 pub const DEW_HEATER: &str = "Antibuée";
 pub const DEW_HEATER_HINT: &str =
-    "Chauffage du correcteur. La commande n’est pas encore envoyée au télescope.";
+    "Chauffage du correcteur via JSON-RPC (pi_output_set2). Indisponible sur Alpaca.";
 pub const DEW_HEATER_ON: &str = "Activer l’antibuée";
+pub const DEW_HEATER_OFF: &str = "Couper l’antibuée";
+pub const DEW_HEATER_STATE_ON: &str = "Antibuée : allumée";
+pub const DEW_HEATER_STATE_OFF: &str = "Antibuée : éteinte";
 
 pub const SAVE_DIR: &str = "Images";
 pub const SAVE_DIR_FIELD: &str = "Dossier de sauvegarde";
 pub const SAVE_DIR_HINT: &str =
-    "Les poses ne sont pas encore écrites sur le disque. Le chemin est mémorisé pour la suite.";
+    "Les JPEG d’aperçu et de session y sont écrits (bouton Enregistrer ou session auto).";
 pub const SAVE_DIR_BROWSE: &str = "Choisir un dossier";
+pub const SAVE_PREVIEW: &str = "Enregistrer l’aperçu";
+pub const PARK: &str = "Mettre au parc";
+pub const SYNC_MOUNT: &str = "Sync monture (Stellarium → SeeStar)";
+pub const SYNC_STELLARIUM: &str = "Aligner Stellarium sur la monture";
+
+pub const STELLARIUM: &str = "Stellarium";
+pub const STELLARIUM_PATH: &str = "Exécutable Stellarium";
+pub const STELLARIUM_PORT: &str = "Port Remote Control";
+pub const STELLARIUM_AUTOSTART: &str = "Lancer Stellarium au démarrage";
+pub const STELLARIUM_CLOSE_ON_EXIT: &str =
+    "Fermer Stellarium à la sortie de dubSeeStar";
+pub const STELLARIUM_ENSURE: &str = "Lancer / rejoindre Stellarium";
+pub const STELLARIUM_OFFLINE: &str = "Stellarium hors ligne";
+pub const STELLARIUM_READY: &str = "Stellarium prêt";
+pub const STELLARIUM_STARTING: &str = "Stellarium…";
+pub const STELLARIUM_NO_OBJECT: &str = "Aucun objet sélectionné";
+pub const STELLARIUM_GOTO: &str = "Pointer l’objet Stellarium";
+pub const STELLARIUM_OBJECT: &str = "Objet Stellarium";
 
 pub const DEEP_SKY_INTRO: &str =
-    "Session de ciel profond : séries de poses courtes, mise au point automatique et filtre Dual-Band.";
+    "Sélectionnez un objet dans Stellarium, pointez le SeeStar, puis enchaînez les poses. Autofocus et recentrage disponibles.";
 pub const DEEP_SKY_CAPTURE: &str = "Session";
 pub const DEEP_SKY_TOOLS: &str = "Outils";
 pub const AUTOFOCUS: &str = "Mise au point automatique";
 pub const DUAL_BAND: &str = "Filtre Dual-Band";
+pub const DUAL_BAND_ON: &str = "Dual-Band : activé";
+pub const DUAL_BAND_OFF: &str = "Dual-Band : IR-cut";
+pub const LIVE_VIEW: &str = "Viseur temps réel";
+pub const LIVE_VIEW_START: &str = "Démarrer le viseur";
+pub const LIVE_VIEW_STOP: &str = "Arrêter le viseur";
+pub const LIVE_VIEW_HINT: &str =
+    "Flux TCP 4800 (comme l’app officielle). Arrête les poses Alpaca en boucle pendant qu’il tourne.";
+pub const LIVE_VIEW_ACTIVE: &str = "Viseur en cours";
 pub const START_SESSION: &str = "Démarrer la session";
 pub const STOP_SESSION: &str = "Arrêter la session";
 pub const RECENTER: &str = "Recentrage";
+pub const SESSION_LIVE: &str = "Session en cours — poses enchaînées.";
 
-pub const PLANETARY_INTRO: &str = "Soleil et Lune, en poses courtes.";
+pub const PLANETARY_INTRO: &str =
+    "Soleil et Lune via Stellarium, puis poses courtes en boucle sur le téléobjectif.";
 pub const SUN: &str = "Soleil";
 pub const MOON: &str = "Lune";
 pub const SUN_FILTER: &str =
     "Le filtre solaire physique doit être en place avant toute pose vers le Soleil.";
-pub const START_SUN: &str = "Démarrer le Soleil";
-pub const STOP_SUN: &str = "Arrêter le Soleil";
-pub const START_MOON: &str = "Démarrer la Lune";
-pub const STOP_MOON: &str = "Arrêter la Lune";
+pub const START_SUN: &str = "Pointer le Soleil";
+pub const STOP_SUN: &str = "Arrêter";
+pub const START_MOON: &str = "Pointer la Lune";
+pub const STOP_MOON: &str = "Arrêter";
+pub const START_PLANETARY_SESSION: &str = "Démarrer les poses";
+pub const STOP_PLANETARY_SESSION: &str = "Arrêter les poses";
 
-pub const OTHER_INTRO: &str = "Mosaïque et filé d’étoiles restent à venir.";
+pub const OTHER_INTRO: &str =
+    "Mosaïque et filé d’étoiles ne sont pas exposés par Alpaca — hors périmètre de cette version.";
 pub const MOSAIC: &str = "Mosaïque";
 pub const LANDSCAPE: &str = "Paysage";
 pub const STAR_TRAIL: &str = "Filé d’étoiles";
 pub const LANDSCAPE_INTRO: &str =
-    "Photo et vidéo de jour : poses courtes pour ne pas saturer le capteur. Le grand-angle est choisi s’il répond, et le suivi des étoiles est coupé.";
+    "Viseur JSON-RPC ou poses Alpaca en boucle, clic pour centrer, autofocus. Grand-angle si dispo ; suivi stellaire coupé.";
 pub const LANDSCAPE_EXPOSURE: &str = "Temps de pose (jour)";
 pub const LANDSCAPE_PHOTO: &str = "Photo";
-pub const LANDSCAPE_VIDEO: &str = "Vidéo";
+pub const LANDSCAPE_VIDEO: &str = "Live";
 pub const LANDSCAPE_PHOTO_HINT: &str = "Une pose, puis l’aperçu.";
 pub const LANDSCAPE_VIDEO_HINT: &str =
-    "Enchaîne des poses courtes et rafraîchit l’aperçu jusqu’à l’arrêt. Aucun fichier vidéo n’est enregistré.";
+    "Live view : poses courtes en boucle. Aucun fichier vidéo n’est enregistré (JPEG session si dossier défini).";
 pub const LANDSCAPE_EXPOSURE_HINT: &str =
     "Fraction (1/125), millisecondes (8 ms) ou secondes (0,25). Entre 1 ms et 2 s.";
 pub const LANDSCAPE_RANGE: &str = "Temps de pose de jour : entre 1 ms et 2 s.";
 pub const LANDSCAPE_APPLIED: &str = "Pose retenue";
 pub const LANDSCAPE_TAKE_PHOTO: &str = "Prendre la photo";
-pub const LANDSCAPE_START_VIDEO: &str = "Démarrer la vidéo";
-pub const LANDSCAPE_STOP_VIDEO: &str = "Arrêter la vidéo";
-pub const LANDSCAPE_VIDEO_LIVE: &str = "Vidéo en cours — l’aperçu se rafraîchit.";
+pub const LANDSCAPE_START_VIDEO: &str = "Démarrer le live";
+pub const LANDSCAPE_STOP_VIDEO: &str = "Arrêter le live";
+pub const LANDSCAPE_VIDEO_LIVE: &str = "Live en cours — cliquez l’image pour centrer.";
 pub const LANDSCAPE_FOV: &str = "Champ de vision";
 pub const LANDSCAPE_FOV_HINT: &str =
-    "Un clic déplace le bras du pas indiqué, puis s’arrête, pour cadrer le paysage.";
+    "Cliquez dans l’aperçu : le bras se déplace pour amener ce point au centre (FOV télé 4,6° / grand-angle 63°).";
 pub const LANDSCAPE_SHUTTER: &str = "Prise";
+pub const PREVIEW_CLICK_HINT: &str = "Clic = centrage auto";
+pub const CAMERA_GAIN: &str = "Gain";
+pub const CAMERA_BIN: &str = "Binning";
+pub const CAMERA_COOLER: &str = "Refroidissement";
 
 pub const CAMERA_0: &str = "Caméra 0 — téléobjectif";
 pub const CAMERA_1: &str = "Caméra 1 — grand-angle";

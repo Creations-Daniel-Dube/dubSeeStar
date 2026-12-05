@@ -7,11 +7,12 @@ use eframe::egui::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::alpaca::{
-    camera_state_label, effective_focus_position, paired_channel, CameraStatus, DiscoveredDevice,
-    FocuserStatus, TelescopeStatus,
+    camera_state_label, click_to_altaz_offset, effective_focus_position, paired_channel,
+    CameraExtras, CameraStatus, DiscoveredDevice, FocuserStatus, TelescopeStatus,
 };
 use crate::config::{self, Config};
 use crate::i18n;
+use crate::stellarium::{SkyObject, StellariumState};
 use crate::worker::{Command, Event};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +110,25 @@ pub struct SeeStarApp {
     landscape_video: bool,
     landscape_video_arm: bool,
     autofocusing: bool,
+    stellarium_state: StellariumState,
+    stellarium_detail: String,
+    stellarium_object: Option<SkyObject>,
+    last_target: Option<SkyObject>,
+    session_active: bool,
+    session_arm: bool,
+    tracking_before_landscape: Option<bool>,
+    camera_extras: CameraExtras,
+    preview_size: Option<(u32, u32)>,
+    stellarium_port_s: String,
+    click_feedback: Option<(f32, f32, Instant)>,
+    resume_live_after_jog: bool,
+    /// true si dubSeeStar a lancé Stellarium dans cette session.
+    stellarium_spawned_by_us: bool,
+    jsonrpc_ok: bool,
+    jsonrpc_detail: String,
+    dew_heater_on: bool,
+    dual_band_on: bool,
+    live_view_active: bool,
 }
 
 struct LogLine {
@@ -129,7 +149,8 @@ impl SeeStarApp {
         let altaz_step = format_duration(config.last_altaz_step);
         let landscape_photo_s = exposure_field(config.landscape_photo_s, PHOTO_STOPS);
         let landscape_video_s = exposure_field(config.landscape_video_s, VIDEO_STOPS);
-        let app = Self {
+        let stellarium_port_s = config.stellarium_port.to_string();
+        let mut app = Self {
             cmd,
             evt,
             ip: config.last_ip.clone(),
@@ -170,12 +191,55 @@ impl SeeStarApp {
             landscape_video: false,
             autofocusing: false,
             landscape_video_arm: false,
+            stellarium_state: StellariumState::Offline,
+            stellarium_detail: String::new(),
+            stellarium_object: None,
+            last_target: None,
+            session_active: false,
+            session_arm: false,
+            tracking_before_landscape: None,
+            camera_extras: CameraExtras::default(),
+            preview_size: None,
+            stellarium_port_s,
+            click_feedback: None,
+            resume_live_after_jog: false,
+            stellarium_spawned_by_us: false,
+            jsonrpc_ok: false,
+            jsonrpc_detail: String::new(),
+            dew_heater_on: false,
+            dual_band_on: false,
+            live_view_active: false,
         };
         let duration = app.config.last_exposure_s.clamp(0.001, 30.0);
         app.send(Command::SetPreviewDuration {
             duration_s: duration,
         });
+        if !app.config.last_save_dir.trim().is_empty() {
+            app.send(Command::SetAutoSave {
+                dir: Some(app.config.last_save_dir.clone()),
+            });
+        }
+        if app.config.stellarium_autostart {
+            app.ensure_stellarium();
+        }
         app
+    }
+
+    fn ensure_stellarium(&mut self) {
+        let port = self
+            .stellarium_port_s
+            .trim()
+            .parse()
+            .unwrap_or(self.config.stellarium_port);
+        let cleaned = self.config.stellarium_path.trim().trim_matches('"').trim_matches('\'').trim();
+        if cleaned != self.config.stellarium_path {
+            self.config.stellarium_path = cleaned.to_string();
+        }
+        self.send(Command::StellariumEnsure {
+            exe_path: self.config.stellarium_path.clone(),
+            port,
+            patch_config: true,
+        });
     }
 
     fn send(&self, cmd: Command) {
@@ -251,9 +315,12 @@ impl SeeStarApp {
                     );
                     self.persist();
                     if self.on_landscape() {
+                        self.tracking_before_landscape = self.status.tracking;
                         self.send(Command::SetTracking { on: false });
                         self.arm_landscape_duration();
+                        self.maybe_start_landscape_live();
                     }
+                    self.send(Command::ProbeCameraExtras);
                 }
                 Event::Disconnected => {
                     self.connected = false;
@@ -269,6 +336,11 @@ impl SeeStarApp {
                     self.preview = None;
                     self.preview_caption.clear();
                     self.focuser_error.clear();
+                    self.jsonrpc_ok = false;
+                    self.jsonrpc_detail.clear();
+                    self.dew_heater_on = false;
+                    self.dual_band_on = false;
+                    self.live_view_active = false;
                     self.banner = Banner::Empty;
                     self.log("Déconnecté.", false);
                 }
@@ -281,6 +353,7 @@ impl SeeStarApp {
                 }
                 Event::Preview(frame) => {
                     self.preview_loading = false;
+                    self.preview_size = Some((frame.width, frame.height));
                     let img = ColorImage::from_rgba_unmultiplied(
                         [frame.width as usize, frame.height as usize],
                         &frame.rgba,
@@ -294,8 +367,16 @@ impl SeeStarApp {
                         crate::alpaca::PreviewSource::ImageBytes => {
                             format!("ImageBytes Alpaca {}×{}", frame.width, frame.height)
                         }
+                        crate::alpaca::PreviewSource::Live => {
+                            format!("Viseur {}×{}", frame.width, frame.height)
+                        }
                     };
-                    if !self.landscape_video && !self.landscape_video_arm {
+                    if !self.landscape_video
+                        && !self.landscape_video_arm
+                        && !self.session_active
+                        && !self.session_arm
+                        && !self.live_view_active
+                    {
                         self.log("Aperçu mis à jour.", false);
                     }
                 }
@@ -306,6 +387,11 @@ impl SeeStarApp {
                 }
                 Event::Slewing { active } => {
                     self.slewing = active;
+                    if !active && self.resume_live_after_jog {
+                        self.resume_live_after_jog = false;
+                        self.landscape_kind = LandscapeKind::Video;
+                        self.maybe_start_landscape_live();
+                    }
                     self.refresh_banner();
                 }
                 Event::Exposing { active } => {
@@ -313,11 +399,16 @@ impl SeeStarApp {
                     if active && self.landscape_video_arm {
                         self.landscape_video = true;
                     }
+                    if active && self.session_arm {
+                        self.session_active = true;
+                    }
                     if !active {
                         self.landscape_video = false;
                         self.landscape_video_arm = false;
+                        self.session_active = false;
+                        self.session_arm = false;
                     }
-                    self.preview_loading = active && !self.landscape_video;
+                    self.preview_loading = active && !self.landscape_video && !self.session_active;
                     self.refresh_banner();
                 }
                 Event::HttpError(msg) => {
@@ -384,6 +475,69 @@ impl SeeStarApp {
                         }
                     }
                 }
+                Event::PreviewSaved(path) => {
+                    self.log(format!("Image enregistrée : {path}"), false);
+                }
+                Event::CameraExtras(extras) => {
+                    self.camera_extras = extras;
+                }
+                Event::Stellarium { state, detail } => {
+                    self.stellarium_state = state;
+                    self.stellarium_detail = detail;
+                    match state {
+                        StellariumState::Ready => {
+                            self.log("Stellarium Remote Control prêt.", false)
+                        }
+                        StellariumState::Offline => {
+                            self.log(
+                                format!("Stellarium : {}", self.stellarium_detail),
+                                true,
+                            )
+                        }
+                        StellariumState::Starting => {}
+                    }
+                }
+                Event::StellariumSpawned => {
+                    self.stellarium_spawned_by_us = true;
+                }
+                Event::StellariumObject(obj) => {
+                    self.stellarium_object = obj.clone();
+                    if let Some(o) = obj {
+                        self.ra_input = format!("{:.6}", o.ra_hours);
+                        self.dec_input = format!("{:.5}", o.dec_deg);
+                        self.last_target = Some(o);
+                    }
+                }
+                Event::JsonRpcReady { ok, detail } => {
+                    self.jsonrpc_ok = ok;
+                    self.jsonrpc_detail = detail.clone();
+                    self.log(
+                        if ok {
+                            format!("{} — {detail}", i18n::JSONRPC_OK)
+                        } else {
+                            format!("{} — {detail}", i18n::JSONRPC_DOWN)
+                        },
+                        !ok,
+                    );
+                }
+                Event::DewHeater { on } => {
+                    self.dew_heater_on = on;
+                }
+                Event::FilterPosition { pos } => {
+                    self.dual_band_on = pos == 2;
+                }
+                Event::JsonRpcError(msg) => {
+                    self.log(msg, true);
+                }
+                Event::LiveView { active } => {
+                    self.live_view_active = active;
+                    if active {
+                        self.landscape_video = false;
+                        self.landscape_video_arm = false;
+                        self.session_active = false;
+                        self.session_arm = false;
+                    }
+                }
             }
         }
     }
@@ -428,6 +582,9 @@ impl SeeStarApp {
         }
         store_day_exposure(&self.landscape_photo_s, &mut self.config.landscape_photo_s);
         store_day_exposure(&self.landscape_video_s, &mut self.config.landscape_video_s);
+        if let Ok(p) = self.stellarium_port_s.trim().parse::<u16>() {
+            self.config.stellarium_port = p;
+        }
         self.config.save();
         self.last_save = Instant::now();
     }
@@ -506,13 +663,23 @@ impl SeeStarApp {
 }
 
 impl eframe::App for SeeStarApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist();
+        if self.config.stellarium_close_on_exit && self.stellarium_spawned_by_us {
+            crate::stellarium::terminate_stellarium_processes();
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
         if self.connected
+            || self.session_active
+            || self.landscape_video
             || matches!(
                 self.banner,
                 Banner::Scanning | Banner::Connecting | Banner::Slewing | Banner::Exposing
             )
+            || self.stellarium_state == StellariumState::Starting
         {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
@@ -543,6 +710,24 @@ impl eframe::App for SeeStarApp {
                 if self.banner == Banner::AlpacaDisabled {
                     ui.label(RichText::new(i18n::BANNER_ALPACA_OFF).color(CONTROL));
                 }
+                ui.horizontal(|ui| {
+                    let (stel, color) = match self.stellarium_state {
+                        StellariumState::Ready => (i18n::STELLARIUM_READY, LABEL),
+                        StellariumState::Starting => (i18n::STELLARIUM_STARTING, CONTROL),
+                        StellariumState::Offline => (i18n::STELLARIUM_OFFLINE, CONTROL),
+                    };
+                    ui.label(RichText::new(stel).color(color));
+                    if !self.stellarium_detail.is_empty() {
+                        ui.weak(&self.stellarium_detail);
+                    }
+                    if let Some(ref obj) = self.stellarium_object {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("{} : {}", i18n::STELLARIUM_OBJECT, obj.name))
+                                .color(LABEL),
+                        );
+                    }
+                });
             });
 
         egui::TopBottomPanel::bottom("log")
@@ -595,34 +780,7 @@ impl eframe::App for SeeStarApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            let cam = if self.selected_optics == 0 {
-                i18n::CAMERA_0
-            } else {
-                i18n::CAMERA_1
-            };
-            ui.heading(format!("{} — {cam}", i18n::SECTION_PREVIEW));
-            if self.landscape_video || self.landscape_video_arm {
-                ui.label(i18n::LANDSCAPE_VIDEO_LIVE);
-            } else if self.preview_loading {
-                ui.label(i18n::PREVIEW_LOADING);
-            }
-            if let Some(tex) = &self.preview {
-                ui.label(&self.preview_caption);
-                let avail = ui.available_size();
-                let size = tex.size_vec2();
-                let scale = (avail.x / size.x).min(avail.y / size.y).min(1.0);
-                let draw = Vec2::new(size.x * scale, size.y * scale);
-                ui.image((tex.id(), draw));
-            } else if self.preview_loading || self.landscape_video || self.landscape_video_arm {
-                ui.add_space(8.0);
-            } else if !self.preview_caption.is_empty() {
-                ui.label(RichText::new(&self.preview_caption).color(CONTROL));
-                ui.add_space(8.0);
-                ui.weak(i18n::PREVIEW_UNAVAILABLE);
-            } else {
-                ui.add_space(24.0);
-                ui.label(i18n::PREVIEW_EMPTY);
-            }
+            self.ui_preview_panel(ui);
         });
     }
 }
@@ -671,6 +829,8 @@ impl SeeStarApp {
                 self.ui_goto(ui);
                 ui.separator();
                 self.ui_altaz(ui, i18n::SECTION_ALTAZ, i18n::ALTAZ_HINT);
+                ui.separator();
+                self.ui_live_view(ui);
                 ui.separator();
                 self.ui_focus(ui);
                 ui.separator();
@@ -747,6 +907,14 @@ impl SeeStarApp {
                 "Aperçu et pose : caméra {}",
                 self.status.camera_index
             ));
+            if self.jsonrpc_ok {
+                ui.label(RichText::new(i18n::JSONRPC_OK).color(Color32::from_rgb(0x2e, 0x7d, 0x32)));
+            } else {
+                ui.label(RichText::new(i18n::JSONRPC_DOWN).color(CONTROL));
+                if !self.jsonrpc_detail.is_empty() {
+                    ui.weak(&self.jsonrpc_detail);
+                }
+            }
         } else {
             ui.weak("Hors connexion.");
         }
@@ -878,10 +1046,54 @@ impl SeeStarApp {
         ui.weak(i18n::DURATION_SETTINGS_HINT);
         ui.add_space(8.0);
         ui.separator();
+        ui.heading(i18n::STELLARIUM);
+        ui.checkbox(
+            &mut self.config.stellarium_autostart,
+            i18n::STELLARIUM_AUTOSTART,
+        );
+        ui.checkbox(
+            &mut self.config.stellarium_close_on_exit,
+            i18n::STELLARIUM_CLOSE_ON_EXIT,
+        );
+        ui.label(i18n::STELLARIUM_PATH);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.config.stellarium_path)
+                .desired_width(ui.available_width().min(320.0)),
+        );
+        ui.horizontal(|ui| {
+            ui.label(i18n::STELLARIUM_PORT);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.stellarium_port_s).desired_width(80.0),
+            );
+        });
+        if ui.button(i18n::STELLARIUM_ENSURE).clicked() {
+            if let Ok(p) = self.stellarium_port_s.trim().parse::<u16>() {
+                self.config.stellarium_port = p;
+            }
+            self.persist();
+            self.ensure_stellarium();
+        }
+        ui.add_space(8.0);
+        ui.separator();
         ui.heading(i18n::DEW_HEATER);
         ui.weak(i18n::DEW_HEATER_HINT);
-        if ui.button(i18n::DEW_HEATER_ON).clicked() {
-            self.coming_soon(i18n::DEW_HEATER_ON);
+        ui.label(if self.dew_heater_on {
+            i18n::DEW_HEATER_STATE_ON
+        } else {
+            i18n::DEW_HEATER_STATE_OFF
+        });
+        ui.add_enabled_ui(self.connected && self.jsonrpc_ok, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button(i18n::DEW_HEATER_ON).clicked() {
+                    self.send(Command::SetDewHeater { on: true });
+                }
+                if ui.button(i18n::DEW_HEATER_OFF).clicked() {
+                    self.send(Command::SetDewHeater { on: false });
+                }
+            });
+        });
+        if self.connected && !self.jsonrpc_ok {
+            ui.weak(i18n::JSONRPC_REQUIRED);
         }
         ui.add_space(8.0);
         ui.separator();
@@ -892,8 +1104,34 @@ impl SeeStarApp {
                 .desired_width(ui.available_width().min(320.0)),
         );
         ui.weak(i18n::SAVE_DIR_HINT);
-        if ui.button(i18n::SAVE_DIR_BROWSE).clicked() {
-            self.coming_soon(i18n::SAVE_DIR_BROWSE);
+        ui.horizontal(|ui| {
+            if ui.button(i18n::SAVE_DIR_BROWSE).clicked() {
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    self.config.last_save_dir = path.display().to_string();
+                    self.send(Command::SetAutoSave {
+                        dir: Some(self.config.last_save_dir.clone()),
+                    });
+                    self.persist();
+                }
+            }
+            if ui.button(i18n::SAVE_PREVIEW).clicked() {
+                self.save_current_preview();
+            }
+        });
+        if self.connected {
+            ui.separator();
+            if ui.button(i18n::PARK).clicked() {
+                self.send(Command::Park);
+            }
+            if let Some(g) = self.camera_extras.gain {
+                kv(ui, i18n::CAMERA_GAIN, g.to_string());
+            }
+            if let (Some(bx), Some(by)) = (self.camera_extras.binx, self.camera_extras.biny) {
+                kv(ui, i18n::CAMERA_BIN, format!("{bx}×{by}"));
+            }
+            if let Some(on) = self.camera_extras.cooler_on {
+                kv(ui, i18n::CAMERA_COOLER, yn(Some(on)));
+            }
         }
         self.show_notice(ui);
     }
@@ -901,44 +1139,94 @@ impl SeeStarApp {
     fn ui_deep_sky(&mut self, ui: &mut Ui) {
         ui.heading(i18n::PAGE_DEEP_SKY);
         ui.weak(i18n::DEEP_SKY_INTRO);
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+        self.ui_stellarium_target(ui);
+        ui.separator();
         ui.label(RichText::new(i18n::DEEP_SKY_CAPTURE).strong());
+        if self.session_active || self.session_arm {
+            ui.label(RichText::new(i18n::SESSION_LIVE).color(CONTROL));
+        }
         ui.horizontal(|ui| {
-            if ui.button(i18n::START_SESSION).clicked() {
-                self.coming_soon(i18n::START_SESSION);
-            }
+            let can = self.connected && !self.exposing && !self.slewing && !self.autofocusing;
+            ui.add_enabled_ui(can, |ui| {
+                if ui.button(i18n::START_SESSION).clicked() {
+                    self.start_sky_session();
+                }
+            });
             if ui.button(i18n::STOP_SESSION).clicked() {
-                self.coming_soon(i18n::STOP_SESSION);
+                self.stop_sky_session();
             }
         });
-        if ui.button(i18n::RECENTER).clicked() {
-            self.coming_soon(i18n::RECENTER);
-        }
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(self.connected && !self.slewing, |ui| {
+                if ui.button(i18n::STELLARIUM_GOTO).clicked() {
+                    self.goto_stellarium_object();
+                }
+                if ui.button(i18n::RECENTER).clicked() {
+                    self.recenter_last_target();
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            if ui.button(i18n::SYNC_MOUNT).clicked() {
+                self.sync_mount_from_stellarium();
+            }
+            if ui.button(i18n::SYNC_STELLARIUM).clicked() {
+                self.send(Command::SyncStellariumView);
+            }
+        });
         ui.add_space(8.0);
         ui.separator();
         ui.label(RichText::new(i18n::DEEP_SKY_TOOLS).strong());
+        self.ui_optics(ui);
         if ui.button(i18n::AUTOFOCUS).clicked() {
-            self.coming_soon(i18n::AUTOFOCUS);
+            self.on_autofocus();
         }
-        if ui.button(i18n::DUAL_BAND).clicked() {
-            self.coming_soon(i18n::DUAL_BAND);
+        ui.label(if self.dual_band_on {
+            i18n::DUAL_BAND_ON
+        } else {
+            i18n::DUAL_BAND_OFF
+        });
+        ui.add_enabled_ui(self.connected && self.jsonrpc_ok, |ui| {
+            let label = if self.dual_band_on {
+                "Couper Dual-Band (IR-cut)"
+            } else {
+                i18n::DUAL_BAND
+            };
+            if ui.button(label).clicked() {
+                self.send(Command::SetDualBand {
+                    on: !self.dual_band_on,
+                });
+            }
+        });
+        if self.connected && !self.jsonrpc_ok {
+            ui.weak(i18n::JSONRPC_REQUIRED);
         }
+        ui.separator();
+        self.ui_live_view(ui);
+        ui.separator();
+        self.ui_focus(ui);
         self.show_notice(ui);
     }
 
     fn ui_planetary(&mut self, ui: &mut Ui) {
         ui.heading(i18n::PAGE_PLANETARY);
         ui.weak(i18n::PLANETARY_INTRO);
+        ui.add_space(6.0);
+        self.ui_stellarium_target(ui);
         ui.add_space(8.0);
         ui.group(|ui| {
             ui.heading(i18n::SUN);
             ui.label(RichText::new(i18n::SUN_FILTER).color(CONTROL));
             ui.horizontal(|ui| {
-                if ui.button(i18n::START_SUN).clicked() {
-                    self.coming_soon(i18n::START_SUN);
-                }
+                ui.add_enabled_ui(self.connected && !self.slewing, |ui| {
+                    if ui.button(i18n::START_SUN).clicked() {
+                        self.planetary_goto("Sun");
+                    }
+                });
                 if ui.button(i18n::STOP_SUN).clicked() {
-                    self.coming_soon(i18n::STOP_SUN);
+                    self.stop_sky_session();
+                    self.send(Command::AbortSlew);
                 }
             });
         });
@@ -946,14 +1234,34 @@ impl SeeStarApp {
         ui.group(|ui| {
             ui.heading(i18n::MOON);
             ui.horizontal(|ui| {
-                if ui.button(i18n::START_MOON).clicked() {
-                    self.coming_soon(i18n::START_MOON);
-                }
+                ui.add_enabled_ui(self.connected && !self.slewing, |ui| {
+                    if ui.button(i18n::START_MOON).clicked() {
+                        self.planetary_goto("Moon");
+                    }
+                });
                 if ui.button(i18n::STOP_MOON).clicked() {
-                    self.coming_soon(i18n::STOP_MOON);
+                    self.stop_sky_session();
+                    self.send(Command::AbortSlew);
                 }
             });
         });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let can = self.connected && !self.exposing && !self.autofocusing;
+            ui.add_enabled_ui(can, |ui| {
+                if ui.button(i18n::START_PLANETARY_SESSION).clicked() {
+                    self.start_sky_session();
+                }
+            });
+            if ui.button(i18n::STOP_PLANETARY_SESSION).clicked() {
+                self.stop_sky_session();
+            }
+        });
+        ui.separator();
+        self.ui_optics(ui);
+        if ui.button(i18n::AUTOFOCUS).clicked() {
+            self.on_autofocus();
+        }
         self.show_notice(ui);
     }
 
@@ -961,12 +1269,11 @@ impl SeeStarApp {
         ui.heading(i18n::PAGE_OTHER);
         ui.weak(i18n::OTHER_INTRO);
         ui.add_space(8.0);
-        if ui.button(i18n::MOSAIC).clicked() {
-            self.coming_soon(i18n::MOSAIC);
-        }
-        if ui.button(i18n::STAR_TRAIL).clicked() {
-            self.coming_soon(i18n::STAR_TRAIL);
-        }
+        ui.add_enabled_ui(false, |ui| {
+            let _ = ui.button(i18n::MOSAIC);
+            let _ = ui.button(i18n::STAR_TRAIL);
+        });
+        ui.weak(i18n::NOT_VIA_ALPACA);
         self.show_notice(ui);
     }
 
@@ -1039,14 +1346,46 @@ impl SeeStarApp {
             }
         }
         ui.weak(i18n::LANDSCAPE_EXPOSURE_HINT);
+        ui.weak(i18n::LANDSCAPE_FOV_HINT);
         ui.add_space(4.0);
         ui.label(RichText::new(i18n::LANDSCAPE_SHUTTER).strong());
         self.ui_landscape_capture(ui);
 
         ui.separator();
-        self.ui_altaz(ui, i18n::LANDSCAPE_FOV, i18n::LANDSCAPE_FOV_HINT);
+        self.ui_live_view(ui);
+        ui.separator();
+        self.ui_altaz(ui, i18n::LANDSCAPE_FOV, i18n::ALTAZ_HINT);
         ui.separator();
         self.ui_focus(ui);
+    }
+
+    fn ui_live_view(&mut self, ui: &mut Ui) {
+        ui.heading(i18n::LIVE_VIEW);
+        ui.weak(i18n::LIVE_VIEW_HINT);
+        if self.live_view_active {
+            ui.label(RichText::new(i18n::LIVE_VIEW_ACTIVE).strong());
+        }
+        ui.add_enabled_ui(self.connected && self.jsonrpc_ok, |ui| {
+            ui.horizontal(|ui| {
+                if !self.live_view_active {
+                    if ui.button(i18n::LIVE_VIEW_START).clicked() {
+                        if self.landscape_video || self.landscape_video_arm || self.session_active {
+                            self.send(Command::StopExposure);
+                            self.landscape_video = false;
+                            self.landscape_video_arm = false;
+                            self.session_active = false;
+                            self.session_arm = false;
+                        }
+                        self.send(Command::StartLiveView);
+                    }
+                } else if ui.button(i18n::LIVE_VIEW_STOP).clicked() {
+                    self.send(Command::StopLiveView);
+                }
+            });
+        });
+        if self.connected && !self.jsonrpc_ok {
+            ui.weak(i18n::JSONRPC_REQUIRED);
+        }
     }
 
     fn ui_landscape_capture(&mut self, ui: &mut Ui) {
@@ -1108,21 +1447,47 @@ impl SeeStarApp {
 
     fn open_landscape(&mut self) {
         self.page_notice.clear();
+        if self.session_active || self.session_arm {
+            self.stop_sky_session();
+        }
         if self.connected && self.exposing {
             self.send(Command::StopExposure);
         }
         if self.connected {
+            self.tracking_before_landscape = self.status.tracking.or(Some(true));
             self.send(Command::SetTracking { on: false });
             self.select_wide_for_landscape();
         }
+        self.landscape_kind = LandscapeKind::Video;
         self.arm_landscape_duration();
+        self.maybe_start_landscape_live();
     }
 
     fn exit_landscape(&mut self) {
+        if self.live_view_active {
+            self.send(Command::StopLiveView);
+        }
         if self.landscape_video || self.landscape_video_arm || self.exposing {
             self.stop_landscape_capture();
         }
+        if self.connected {
+            let restore = self.tracking_before_landscape.unwrap_or(true);
+            self.send(Command::SetTracking { on: restore });
+        }
+        self.tracking_before_landscape = None;
         self.restore_trial_preview();
+    }
+
+    fn maybe_start_landscape_live(&mut self) {
+        if !self.connected || self.exposing || self.slewing || self.autofocusing {
+            return;
+        }
+        if self.live_view_active || self.landscape_video || self.landscape_video_arm {
+            return;
+        }
+        if self.landscape_kind == LandscapeKind::Video {
+            self.start_landscape_capture(true);
+        }
     }
 
     fn stop_landscape_capture(&mut self) {
@@ -1143,6 +1508,9 @@ impl SeeStarApp {
         };
         if !self.connected {
             return;
+        }
+        if self.live_view_active {
+            self.send(Command::StopLiveView);
         }
         self.persist();
         if video {
@@ -1201,12 +1569,6 @@ impl SeeStarApp {
         self.page == Page::Landscape
     }
 
-    fn coming_soon(&mut self, name: &str) {
-        let msg = format!("{name} : {}", i18n::COMING_SOON);
-        self.page_notice = msg.clone();
-        self.log(msg, false);
-    }
-
     fn show_notice(&self, ui: &mut Ui) {
         if self.page_notice.is_empty() {
             return;
@@ -1217,6 +1579,238 @@ impl SeeStarApp {
                 .strong()
                 .color(LABEL),
         );
+    }
+
+    fn ui_stellarium_target(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new(i18n::STELLARIUM).strong());
+        match self.stellarium_state {
+            StellariumState::Ready => {
+                if let Some(ref obj) = self.stellarium_object {
+                    kv(ui, i18n::STELLARIUM_OBJECT, obj.name.clone());
+                    kv(ui, i18n::RA, config::format_ra(obj.ra_hours));
+                    kv(ui, i18n::DEC, config::format_dec(obj.dec_deg));
+                    if let Some(above) = obj.above_horizon {
+                        kv(ui, "Au-dessus de l’horizon", yn(Some(above)));
+                    }
+                } else {
+                    ui.weak(i18n::STELLARIUM_NO_OBJECT);
+                }
+            }
+            StellariumState::Starting => {
+                ui.label(i18n::STELLARIUM_STARTING);
+            }
+            StellariumState::Offline => {
+                ui.label(RichText::new(i18n::STELLARIUM_OFFLINE).color(CONTROL));
+                if ui.button(i18n::STELLARIUM_ENSURE).clicked() {
+                    self.ensure_stellarium();
+                }
+            }
+        }
+    }
+
+    fn ui_preview_panel(&mut self, ui: &mut Ui) {
+        let cam = if self.selected_optics == 0 {
+            i18n::CAMERA_0
+        } else {
+            i18n::CAMERA_1
+        };
+        ui.horizontal(|ui| {
+            ui.heading(format!("{} — {cam}", i18n::SECTION_PREVIEW));
+            if self.on_landscape() || self.page == Page::DeepSky || self.page == Page::Planetary {
+                ui.weak(i18n::PREVIEW_CLICK_HINT);
+            }
+        });
+        if self.landscape_video || self.landscape_video_arm {
+            ui.label(i18n::LANDSCAPE_VIDEO_LIVE);
+        } else if self.session_active || self.session_arm {
+            ui.label(i18n::SESSION_LIVE);
+        } else if self.preview_loading {
+            ui.label(i18n::PREVIEW_LOADING);
+        }
+        if let Some(ref obj) = self.stellarium_object {
+            if matches!(self.page, Page::DeepSky | Page::Planetary) {
+                ui.label(
+                    RichText::new(format!("{} — {}", obj.name, config::format_ra(obj.ra_hours)))
+                        .color(LABEL),
+                );
+            }
+        }
+        let clickable = self.connected
+            && self.preview.is_some()
+            && !self.slewing
+            && !self.autofocusing
+            && (self.on_landscape()
+                || matches!(self.page, Page::DeepSky | Page::Planetary | Page::Trials));
+        if let Some(tex) = self.preview.clone() {
+            ui.label(&self.preview_caption);
+            let avail = ui.available_size();
+            let size = tex.size_vec2();
+            let scale = (avail.x / size.x).min(avail.y / size.y).min(1.0);
+            let draw = Vec2::new(size.x * scale, size.y * scale);
+            let (resp, painter) = ui.allocate_painter(draw, egui::Sense::click());
+            let rect = resp.rect;
+            painter.image(
+                tex.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            // Réticule central
+            let c = rect.center();
+            let cross = 14.0;
+            painter.line_segment(
+                [egui::pos2(c.x - cross, c.y), egui::pos2(c.x + cross, c.y)],
+                egui::Stroke::new(1.2_f32, LABEL),
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - cross), egui::pos2(c.x, c.y + cross)],
+                egui::Stroke::new(1.2_f32, LABEL),
+            );
+            if let Some((nx, ny, at)) = self.click_feedback {
+                if at.elapsed() < Duration::from_millis(800) {
+                    let p = egui::pos2(
+                        rect.left() + nx * rect.width(),
+                        rect.top() + ny * rect.height(),
+                    );
+                    painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0_f32, CONTROL));
+                } else {
+                    self.click_feedback = None;
+                }
+            }
+            if clickable && resp.clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let nx = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    let ny = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                    self.click_feedback = Some((nx, ny, Instant::now()));
+                    let (w, h) = self.preview_size.unwrap_or((size.x as u32, size.y as u32));
+                    let (daz, dalt) =
+                        click_to_altaz_offset(nx as f64, ny as f64, w, h, self.selected_optics);
+                    let resume_live = self.landscape_video || self.landscape_video_arm;
+                    if resume_live {
+                        self.stop_landscape_capture();
+                        self.resume_live_after_jog = true;
+                    }
+                    self.send(Command::JogAltAz {
+                        az_deg: daz,
+                        alt_deg: dalt,
+                    });
+                    self.log(
+                        format!("Centrage aperçu : az {daz:+.2}°, alt {dalt:+.2}°."),
+                        false,
+                    );
+                }
+            }
+        } else if self.preview_loading
+            || self.landscape_video
+            || self.landscape_video_arm
+            || self.session_active
+        {
+            ui.add_space(8.0);
+        } else if !self.preview_caption.is_empty() {
+            ui.label(RichText::new(&self.preview_caption).color(CONTROL));
+            ui.add_space(8.0);
+            ui.weak(i18n::PREVIEW_UNAVAILABLE);
+        } else {
+            ui.add_space(24.0);
+            ui.label(i18n::PREVIEW_EMPTY);
+        }
+    }
+
+    fn goto_stellarium_object(&mut self) {
+        if self.selected_optics != 0 {
+            self.selected_optics = 0;
+            self.send(Command::SelectOptics { index: 0 });
+        }
+        self.send(Command::SetTracking { on: true });
+        self.send(Command::GotoStellariumSelection);
+        if let Some(ref obj) = self.stellarium_object {
+            self.last_target = Some(obj.clone());
+        }
+    }
+
+    fn recenter_last_target(&mut self) {
+        if let Some(ref obj) = self.last_target.clone() {
+            self.send(Command::SetTracking { on: true });
+            self.send(Command::Goto {
+                ra_hours: obj.ra_hours,
+                dec_deg: obj.dec_deg,
+            });
+        } else {
+            self.goto_stellarium_object();
+        }
+    }
+
+    fn sync_mount_from_stellarium(&mut self) {
+        let obj = self
+            .stellarium_object
+            .clone()
+            .or_else(|| self.last_target.clone());
+        if let Some(obj) = obj {
+            self.send(Command::SyncCoords {
+                ra_hours: obj.ra_hours,
+                dec_deg: obj.dec_deg,
+            });
+        } else {
+            self.log("Aucun objet Stellarium pour la sync.", true);
+        }
+    }
+
+    fn planetary_goto(&mut self, name: &str) {
+        if self.selected_optics != 0 {
+            self.selected_optics = 0;
+            self.send(Command::SelectOptics { index: 0 });
+        }
+        self.send(Command::StellariumFocus {
+            target: name.into(),
+        });
+        self.send(Command::SetTracking { on: true });
+        // Laisse le poll Stellarium mettre à jour, puis pointe
+        self.send(Command::GotoStellariumSelection);
+    }
+
+    fn start_sky_session(&mut self) {
+        let duration = match self.trial_duration() {
+            Ok(v) => v,
+            Err(e) => {
+                self.log(e, true);
+                return;
+            }
+        };
+        if !self.connected {
+            return;
+        }
+        self.persist();
+        self.session_arm = true;
+        if !self.config.last_save_dir.trim().is_empty() {
+            self.send(Command::SetAutoSave {
+                dir: Some(self.config.last_save_dir.clone()),
+            });
+        }
+        self.send(Command::StartExposure {
+            duration_s: duration,
+            light: true,
+            video: true,
+        });
+    }
+
+    fn stop_sky_session(&mut self) {
+        self.session_arm = false;
+        self.session_active = false;
+        if self.connected {
+            self.send(Command::StopExposure);
+        }
+    }
+
+    fn save_current_preview(&mut self) {
+        let dir = self.config.last_save_dir.trim();
+        if dir.is_empty() {
+            self.log("Choisissez un dossier de sauvegarde dans Réglages.", true);
+            return;
+        }
+        self.send(Command::SavePreview {
+            dir: dir.to_string(),
+            prefix: "preview".into(),
+        });
     }
 
     fn ui_exposure(&mut self, ui: &mut Ui) {
