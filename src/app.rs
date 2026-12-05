@@ -129,6 +129,8 @@ pub struct SeeStarApp {
     dew_heater_on: bool,
     dual_band_on: bool,
     live_view_active: bool,
+    live_ae: bool,
+    live_ae_status: String,
 }
 
 struct LogLine {
@@ -209,6 +211,8 @@ impl SeeStarApp {
             dew_heater_on: false,
             dual_band_on: false,
             live_view_active: false,
+            live_ae: true,
+            live_ae_status: String::new(),
         };
         let duration = app.config.last_exposure_s.clamp(0.001, 30.0);
         app.send(Command::SetPreviewDuration {
@@ -529,6 +533,24 @@ impl SeeStarApp {
                         self.landscape_video_arm = false;
                         self.session_active = false;
                         self.session_arm = false;
+                    } else {
+                        self.live_ae_status.clear();
+                    }
+                }
+                Event::LiveAeStatus {
+                    exp_ms,
+                    gain,
+                    mean,
+                    enabled,
+                } => {
+                    self.live_ae = enabled;
+                    if enabled {
+                        self.live_ae_status = format!(
+                            "AE : {exp_ms} ms · gain {gain} · niv. {:.0}%",
+                            mean * 100.0
+                        );
+                    } else {
+                        self.live_ae_status = "AE coupée".into();
                     }
                 }
             }
@@ -690,6 +712,7 @@ impl SeeStarApp {
             duration_s: duration,
             light: self.light,
             video: false,
+            persist: true,
         });
     }
 }
@@ -1439,6 +1462,17 @@ impl SeeStarApp {
         if self.live_view_active {
             ui.label(RichText::new(i18n::LIVE_VIEW_ACTIVE).strong());
         }
+        let mut ae = self.live_ae;
+        if ui.checkbox(&mut ae, i18n::LIVE_VIEW_AE).changed() {
+            self.live_ae = ae;
+            if self.live_view_active {
+                self.send(Command::SetLiveViewAe { enabled: ae });
+            }
+        }
+        ui.weak(i18n::LIVE_VIEW_AE_HINT);
+        if !self.live_ae_status.is_empty() {
+            ui.label(&self.live_ae_status);
+        }
         ui.add_enabled_ui(self.connected && self.jsonrpc_ok, |ui| {
             ui.horizontal(|ui| {
                 if !self.live_view_active {
@@ -1450,7 +1484,11 @@ impl SeeStarApp {
                             self.session_active = false;
                             self.session_arm = false;
                         }
-                        self.send(Command::StartLiveView);
+                        let duration_s = self.landscape_duration().unwrap_or(0.002);
+                        self.send(Command::StartLiveView {
+                            duration_s,
+                            auto_exposure: self.live_ae,
+                        });
                     }
                 } else if ui.button(i18n::LIVE_VIEW_STOP).clicked() {
                     self.send(Command::StopLiveView);
@@ -1594,6 +1632,8 @@ impl SeeStarApp {
             duration_s: duration,
             light: true,
             video,
+            // Live paysage = aperçu seulement ; Photo / session = JPEG si dossier défini.
+            persist: !video,
         });
     }
 
@@ -1612,6 +1652,9 @@ impl SeeStarApp {
     fn arm_landscape_duration(&self) {
         if let Ok(duration_s) = self.landscape_duration() {
             self.send(Command::SetPreviewDuration { duration_s });
+            if self.live_view_active {
+                self.send(Command::SetLiveViewExposure { duration_s });
+            }
         }
     }
 
@@ -1864,6 +1907,7 @@ impl SeeStarApp {
             duration_s: duration,
             light: true,
             video: true,
+            persist: true,
         });
     }
 
@@ -2106,7 +2150,9 @@ impl SeeStarApp {
             if self.autofocusing {
                 if ui.button(i18n::FOCUS_HALT).clicked() {
                     self.focuser_error.clear();
-                    self.send(Command::StopExposure);
+                    self.send(Command::FocuserHalt {
+                        index: self.selected_optics,
+                    });
                 }
             } else {
                 ui.add_enabled_ui(!moving, |ui| {
@@ -2141,6 +2187,25 @@ impl SeeStarApp {
         }
     }
 
+    /// Focus = viseur : démarre le Live view si besoin (jamais une pose photo).
+    fn ensure_live_for_focus(&mut self) {
+        if self.live_view_active || !self.connected || !self.jsonrpc_ok {
+            return;
+        }
+        if self.landscape_video || self.landscape_video_arm || self.session_active {
+            self.send(Command::StopExposure);
+            self.landscape_video = false;
+            self.landscape_video_arm = false;
+            self.session_active = false;
+            self.session_arm = false;
+        }
+        let duration_s = self.landscape_duration().unwrap_or(0.002);
+        self.send(Command::StartLiveView {
+            duration_s,
+            auto_exposure: self.live_ae,
+        });
+    }
+
     fn on_autofocus(&mut self) {
         let idx = self.selected_optics;
         let st = &self.focusers[idx as usize];
@@ -2157,24 +2222,20 @@ impl SeeStarApp {
                 return;
             }
         };
-        let duration_s = if self.on_landscape() {
-            self.landscape_duration()
-        } else {
-            self.trial_duration()
-        };
-        let duration_s = match duration_s {
-            Ok(seconds) => seconds,
-            Err(err) => {
-                self.log(err, true);
-                return;
-            }
-        };
+        if !self.jsonrpc_ok {
+            let msg = "Autofocus : viseur JSON-RPC requis.".to_string();
+            self.focuser_error = msg.clone();
+            self.log(msg, true);
+            return;
+        }
+        self.ensure_live_for_focus();
         self.focuser_error.clear();
         self.persist();
+        // Stabilisation avant lecture d’une trame live (pas une durée de pose).
         self.send(Command::Autofocus {
             index: idx,
             step,
-            duration_s,
+            duration_s: 0.35,
         });
     }
 
@@ -2191,6 +2252,7 @@ impl SeeStarApp {
             .unwrap_or(10_000)
             .max(1);
         let delta = (step.clamp(1, cap)) * sign;
+        self.ensure_live_for_focus();
         self.focuser_error.clear();
         self.persist();
         self.send(Command::FocuserNudge {
@@ -2207,6 +2269,7 @@ impl SeeStarApp {
                 return;
             }
         };
+        self.ensure_live_for_focus();
         self.focuser_error.clear();
         self.send(Command::FocuserGoto {
             index: self.selected_optics,

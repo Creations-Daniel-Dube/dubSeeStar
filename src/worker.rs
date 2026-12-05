@@ -1,9 +1,11 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::alpaca::{
     classify_connect_error, contrast_score, discover, effective_focus_position, save_preview_jpeg,
@@ -11,7 +13,8 @@ use crate::alpaca::{
     FocuserStatus, PreviewFrame, TelescopeStatus,
 };
 use crate::imaging::{
-    frame_to_preview, ImagingClient, ImagingError, IMAGE_PORT, WIDE_IMAGE_PORT,
+    frame_to_preview, measure_raw_mean, AutoExposure, ImagingClient, ImagingError, IMAGE_PORT,
+    WIDE_IMAGE_PORT,
 };
 use crate::jsonrpc::{
     ConnectOptions, FilterPosition, JsonRpcClient, JsonRpcError, WIDE_CONTROL_PORT,
@@ -45,6 +48,8 @@ pub enum Command {
         light: bool,
         /// Enchaîne les poses jusqu’à `StopExposure` (vidéo / session).
         video: bool,
+        /// Écrire un JPEG dans le dossier de sauvegarde à la fin de chaque pose.
+        persist: bool,
     },
     StopExposure,
     /// Durée utilisée pour la pose de contrôle après un pas de mise au point.
@@ -59,7 +64,8 @@ pub enum Command {
     FocuserNudge { index: u8, delta: i32 },
     FocuserGoto { index: u8, position: i32 },
     FocuserHalt { index: u8 },
-    /// Sept poses autour de la position courante. `duration_s` est plafonné à 1 s.
+    /// Sept positions autour du focus courant, scorées sur le viseur (pas de pose Alpaca).
+    /// `duration_s` = stabilisation avant lecture d’une trame live (plafonné à 1 s).
     Autofocus { index: u8, step: i32, duration_s: f64 },
     SelectOptics { index: u8 },
     ProbeCameraExtras,
@@ -76,7 +82,15 @@ pub enum Command {
     SetAutoSave { dir: Option<String> },
     SetDewHeater { on: bool },
     SetDualBand { on: bool },
-    StartLiveView,
+    /// Viseur JSON-RPC ; `duration_s` = pose continue (réglage Paysage).
+    StartLiveView {
+        duration_s: f64,
+        auto_exposure: bool,
+    },
+    /// Met à jour la pose continue du viseur déjà actif.
+    SetLiveViewExposure { duration_s: f64 },
+    /// Active / coupe l’AE logicielle du viseur.
+    SetLiveViewAe { enabled: bool },
     StopLiveView,
 }
 
@@ -114,10 +128,21 @@ pub enum Event {
     FilterPosition { pos: u8 },
     JsonRpcError(String),
     LiveView { active: bool },
+    /// État AE logicielle (pose / gain / niveau moyen 0–1).
+    LiveAeStatus {
+        exp_ms: u32,
+        gain: i32,
+        mean: f32,
+        enabled: bool,
+    },
 }
 
 /// Résultats des tâches longues renvoyés au dispatcher (seul propriétaire de l’état).
 enum WorkerMsg {
+    /// AE télé : appliquer sur le JSON-RPC 4700 (le wide s’applique dans la boucle).
+    LiveAeApply { exp_ms: u32, gain: i32 },
+    /// Trame viseur pour AF / last_preview (envoyée seulement si demandée).
+    LiveFrame(PreviewFrame),
     ConnectOk {
         gen: u64,
         ip: String,
@@ -152,6 +177,8 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
     let mut connected_ip: Option<String> = None;
     let mut interop_pem_path: Option<std::path::PathBuf> = None;
     let mut live_view: Option<LiveViewTask> = None;
+    // Pose continue du viseur (s), issue du réglage Paysage.
+    let mut live_exposure_s: f64 = 0.002;
     let mut poll = interval(Duration::from_millis(250));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stellarium_poll = interval(Duration::from_millis(1500));
@@ -426,6 +453,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                         duration_s,
                         light,
                         video,
+                        persist,
                     } => {
                         let Some(c) = client.as_ref() else {
                             let _ = evt.send(Event::HttpError("Pas de connexion Alpaca.".into()));
@@ -435,11 +463,18 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             let _ = evt.send(Event::HttpError("Durée de pose invalide.".into()));
                             continue;
                         }
-                        stop_live_view(&mut live_view, jsonrpc.as_ref(), &evt).await;
-                        if let Some(job) = autofocus.take() {
+                        if let Some(job) = autofocus.as_ref() {
                             let _ = c.focuser_halt(job.index).await;
-                            let _ = evt.send(Event::Autofocus { active: false });
                         }
+                        if autofocus.is_some() {
+                            drop_autofocus(
+                                &mut autofocus,
+                                live_view.as_ref(),
+                                &evt,
+                                "Autofocus interrompu.",
+                            );
+                        }
+                        stop_live_view(&mut live_view, jsonrpc.as_ref(), &evt).await;
                         preview_duration = duration_s.clamp(0.001, 30.0);
                         match begin_capture(
                             c,
@@ -449,6 +484,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             &evt,
                             video,
                             true,
+                            persist,
                         )
                         .await
                         {
@@ -481,10 +517,16 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                     Command::StopExposure => {
                         let Some(c) = client.as_ref() else { continue; };
                         let had_capture = capture.take().is_some();
-                        let stopping_af = if let Some(job) = autofocus.take() {
-                            let _ = c.focuser_halt(job.index).await;
-                            let _ = evt.send(Event::Autofocus { active: false });
-                            let _ = evt.send(Event::Info("Autofocus interrompu.".into()));
+                        let stopping_af = if autofocus.is_some() {
+                            if let Some(job) = autofocus.as_ref() {
+                                let _ = c.focuser_halt(job.index).await;
+                            }
+                            drop_autofocus(
+                                &mut autofocus,
+                                live_view.as_ref(),
+                                &evt,
+                                "Autofocus interrompu.",
+                            );
                             true
                         } else {
                             false
@@ -504,7 +546,11 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                     Command::FetchPreview => {
                         let Some(c) = client.as_ref() else { continue; };
                         let d = preview_duration.clamp(0.001, 30.0);
-                        match begin_capture(c, camera_index, d, true, &evt, false, true).await {
+                        match begin_capture(
+                            c, camera_index, d, true, &evt, false, true, false,
+                        )
+                        .await
+                        {
                             Ok(cap) => {
                                 let _ = evt.send(Event::Info(
                                     format!(
@@ -587,7 +633,10 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             Err(err) => emit_jsonrpc_fail(&evt, err),
                         }
                     }
-                    Command::StartLiveView => {
+                    Command::StartLiveView {
+                        duration_s,
+                        auto_exposure,
+                    } => {
                         if jsonrpc.is_none() {
                             let _ = evt.send(Event::JsonRpcError(
                                 "JSON-RPC indisponible — fermez l’app officielle et reconnectez."
@@ -605,12 +654,16 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                 let _ = evt.send(Event::Exposing { active: false });
                             }
                         }
+                        live_exposure_s = sanitize_live_exposure(duration_s);
                         if let Err(err) = start_live_view_session(
                             &mut live_view,
                             jsonrpc.as_ref(),
                             &ip,
                             camera_index,
                             interop_pem_path.clone(),
+                            live_exposure_s,
+                            auto_exposure,
+                            internal_tx.clone(),
                             &evt,
                         )
                         .await
@@ -618,7 +671,33 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             emit_jsonrpc_fail(&evt, err);
                         }
                     }
+                    Command::SetLiveViewExposure { duration_s } => {
+                        live_exposure_s = sanitize_live_exposure(duration_s);
+                        if let Some(task) = live_view.as_ref() {
+                            let _ = task.exposure.send(live_exposure_s);
+                            if task.stop_main_view && !*task.ae_enabled.borrow() {
+                                if let Some(rpc) = jsonrpc.as_ref() {
+                                    let _ = rpc
+                                        .prepare_daytime_live(live_exp_ms(live_exposure_s), 0)
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    Command::SetLiveViewAe { enabled } => {
+                        if let Some(task) = live_view.as_ref() {
+                            let _ = task.ae_enabled.send(enabled);
+                        }
+                    }
                     Command::StopLiveView => {
+                        if autofocus.is_some() {
+                            drop_autofocus(
+                                &mut autofocus,
+                                live_view.as_ref(),
+                                &evt,
+                                "Autofocus interrompu (viseur arrêté).",
+                            );
+                        }
                         stop_live_view(&mut live_view, jsonrpc.as_ref(), &evt).await;
                         let _ = evt.send(Event::Info("Viseur arrêté.".into()));
                     }
@@ -739,10 +818,14 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                         }
                     }
                     Command::FocuserNudge { index, delta } => {
-                        if autofocus.take().is_some() {
+                        if autofocus.is_some() {
                             capture = None;
-                            let _ = evt.send(Event::Autofocus { active: false });
-                            let _ = evt.send(Event::Info("Autofocus interrompu.".into()));
+                            drop_autofocus(
+                                &mut autofocus,
+                                live_view.as_ref(),
+                                &evt,
+                                "Autofocus interrompu.",
+                            );
                         }
                         let Some(c) = client.as_ref() else {
                             let _ = evt.send(Event::FocuserError("Pas de connexion Alpaca.".into()));
@@ -755,7 +838,6 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             ));
                             continue;
                         }
-                        let video_live = capture.as_ref().is_some_and(|cap| cap.video);
                         match c.focuser_nudge(index, delta, &st).await {
                             Ok(target) => {
                                 let _ = evt.send(Event::Info(format!(
@@ -767,31 +849,20 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                 let _ = evt.send(Event::Focusers(focusers.clone()));
                                 camera_index = index.min(1);
                                 let _ = evt.send(Event::Optics { index: camera_index });
-                                if !video_live {
-                                    let d = focus_refresh_duration(preview_duration);
-                                    match begin_capture(c, camera_index, d, true, &evt, false, true)
-                                        .await
-                                    {
-                                        Ok(cap) => {
-                                            let _ = evt.send(Event::Info(
-                                                format!(
-                                                    "Pose courte sur caméra {camera_index} après la mise au point."
-                                                ),
-                                            ));
-                                            capture = Some(cap);
-                                        }
-                                        Err(err) => emit_cmd_fail(&evt, err),
-                                    }
-                                }
+                                // Aucune pose Alpaca après focus : jamais de JPEG ici.
                             }
                             Err(err) => emit_focuser_fail(&evt, err),
                         }
                     }
                     Command::FocuserGoto { index, position } => {
-                        if autofocus.take().is_some() {
+                        if autofocus.is_some() {
                             capture = None;
-                            let _ = evt.send(Event::Autofocus { active: false });
-                            let _ = evt.send(Event::Info("Autofocus interrompu.".into()));
+                            drop_autofocus(
+                                &mut autofocus,
+                                live_view.as_ref(),
+                                &evt,
+                                "Autofocus interrompu.",
+                            );
                         }
                         let Some(c) = client.as_ref() else {
                             let _ = evt.send(Event::FocuserError("Pas de connexion Alpaca.".into()));
@@ -810,34 +881,22 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                 }
                                 camera_index = index.min(1);
                                 let _ = evt.send(Event::Optics { index: camera_index });
-                                if !capture.as_ref().is_some_and(|cap| cap.video) {
-                                    let d = focus_refresh_duration(preview_duration);
-                                    match begin_capture(c, camera_index, d, true, &evt, false, true)
-                                        .await
-                                    {
-                                        Ok(cap) => {
-                                            let _ = evt.send(Event::Info(
-                                                format!(
-                                                    "Pose courte sur caméra {camera_index} après la mise au point."
-                                                ),
-                                            ));
-                                            capture = Some(cap);
-                                        }
-                                        Err(err) => emit_cmd_fail(&evt, err),
-                                    }
-                                }
                             }
                             Err(err) => emit_focuser_fail(&evt, err),
                         }
                     }
                     Command::FocuserHalt { index } => {
                         let Some(c) = client.as_ref() else { continue; };
-                        if autofocus.take().is_some() {
+                        if autofocus.is_some() {
                             capture = None;
                             let _ = c.stop_exposure(camera_index).await;
                             let _ = evt.send(Event::Exposing { active: false });
-                            let _ = evt.send(Event::Autofocus { active: false });
-                            let _ = evt.send(Event::Info("Autofocus interrompu.".into()));
+                            drop_autofocus(
+                                &mut autofocus,
+                                live_view.as_ref(),
+                                &evt,
+                                "Autofocus interrompu.",
+                            );
                         }
                         match c.focuser_halt(index).await {
                             Ok(()) => {
@@ -874,22 +933,59 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             continue;
                         };
                         let targets = autofocus_targets(current, step, st.max_step);
-                        let duration = if duration_s.is_finite() {
-                            duration_s.clamp(0.001, 1.0)
+                        let settle = if duration_s.is_finite() {
+                            duration_s.clamp(0.15, 1.0)
                         } else {
-                            0.2
+                            0.35
                         };
+                        // AF = viseur uniquement : couper toute pose Alpaca en cours.
+                        if capture.take().is_some() {
+                            let _ = c.stop_exposure(camera_index).await;
+                            let _ = evt.send(Event::Exposing { active: false });
+                        }
                         camera_index = index;
                         let _ = evt.send(Event::Optics { index });
+                        if live_view.is_none() {
+                            let Some(ip) = connected_ip.clone() else {
+                                let _ = evt.send(Event::FocuserError(
+                                    "Pas de connexion pour démarrer le viseur.".into(),
+                                ));
+                                continue;
+                            };
+                            if jsonrpc.is_none() {
+                                let _ = evt.send(Event::FocuserError(
+                                    "Autofocus : démarrez le viseur (JSON-RPC requis).".into(),
+                                ));
+                                continue;
+                            }
+                            if let Err(err) = start_live_view_session(
+                                &mut live_view,
+                                jsonrpc.as_ref(),
+                                &ip,
+                                camera_index,
+                                interop_pem_path.clone(),
+                                live_exposure_s,
+                                true,
+                                internal_tx.clone(),
+                                &evt,
+                            )
+                            .await
+                            {
+                                let _ = evt.send(Event::FocuserError(format!(
+                                    "Autofocus : impossible de démarrer le viseur ({err})."
+                                )));
+                                continue;
+                            }
+                        }
                         let _ = evt.send(Event::Autofocus { active: true });
                         let _ = evt.send(Event::Info(format!(
-                            "Autofocus : {} positions, pas {step}.",
+                            "Autofocus sur viseur : {} positions, pas {step}.",
                             targets.len()
                         )));
                         let first = targets[0];
                         autofocus = Some(Autofocus {
                             index,
-                            duration,
+                            settle,
                             targets,
                             cursor: 0,
                             best_pos: current,
@@ -901,9 +997,14 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                 saw_motion: false,
                             },
                         });
-                        if let Err(err) = travel_to(c, &mut autofocus, &mut capture, &focusers, &evt).await {
-                            autofocus = None;
-                            let _ = evt.send(Event::Autofocus { active: false });
+                        set_af_sample(live_view.as_ref(), true);
+                        if let Err(err) = travel_to(c, &mut autofocus, &focusers).await {
+                            drop_autofocus(
+                                &mut autofocus,
+                                live_view.as_ref(),
+                                &evt,
+                                "Autofocus interrompu.",
+                            );
                             emit_focuser_fail(&evt, err);
                         }
                     }
@@ -928,6 +1029,10 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                         )));
                         // Relancer le viseur sur le bon port (4800 ↔ 4804).
                         if optics_changed && live_view.is_some() {
+                            let ae_on = live_view
+                                .as_ref()
+                                .map(|t| *t.ae_enabled.borrow())
+                                .unwrap_or(true);
                             if let Some(ip) = connected_ip.clone() {
                                 if let Err(err) = start_live_view_session(
                                     &mut live_view,
@@ -935,6 +1040,9 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                     &ip,
                                     camera_index,
                                     interop_pem_path.clone(),
+                                    live_exposure_s,
+                                    ae_on,
+                                    internal_tx.clone(),
                                     &evt,
                                 )
                                 .await
@@ -1011,6 +1119,35 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             )));
                         }
                     }
+                    WorkerMsg::LiveAeApply { exp_ms, gain } => {
+                        live_exposure_s = sanitize_live_exposure(exp_ms as f64 / 1000.0);
+                        if let Some(rpc) = jsonrpc.as_ref() {
+                            let _ = rpc.prepare_daytime_live(exp_ms, gain).await;
+                        }
+                    }
+                    WorkerMsg::LiveFrame(frame) => {
+                        last_preview = Some(frame.clone());
+                        if let Some(c) = client.as_ref() {
+                            if let Err(err) = on_af_live_frame(
+                                c,
+                                &mut autofocus,
+                                &focusers,
+                                &frame,
+                                live_view.as_ref(),
+                                &evt,
+                            )
+                            .await
+                            {
+                                drop_autofocus(
+                                    &mut autofocus,
+                                    live_view.as_ref(),
+                                    &evt,
+                                    "Autofocus interrompu.",
+                                );
+                                emit_focuser_fail(&evt, err);
+                            }
+                        }
+                    }
                     WorkerMsg::ConnectFail { gen } => {
                         if gen == connect_gen {
                             connecting = false;
@@ -1057,80 +1194,36 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                     let ready = status.image_ready == Some(true)
                         && elapsed >= cap.duration + settle;
                     let timed_out = elapsed > cap.duration + 25.0;
-                    (ready, timed_out, cap.video)
+                    (ready, timed_out, cap.video, cap.persist)
                 });
-                if let Some((true, _, video)) = shot {
+                if let Some((true, _, video, persist)) = shot {
                     capture = None;
                     let frame = c.fetch_preview(camera_index).await;
                     match frame {
                         Ok(frame) => {
-                            let measuring = matches!(
-                                autofocus.as_ref().map(|job| &job.phase),
-                                Some(AfPhase::Measure { .. })
-                            );
-                            let finishing = matches!(
-                                autofocus.as_ref().map(|job| &job.phase),
-                                Some(AfPhase::Final)
-                            );
-                            if measuring {
-                                if let Some(job) = autofocus.as_mut() {
-                                    if let AfPhase::Measure { pos } = job.phase {
-                                        let score = contrast_score(
-                                            frame.width,
-                                            frame.height,
-                                            &frame.rgba,
-                                        );
-                                        let _ = evt.send(Event::Info(format!(
-                                            "Autofocus {pos} : netteté {score:.0}."
-                                        )));
-                                        if score > job.best_score {
-                                            job.best_score = score;
-                                            job.best_pos = pos;
-                                        }
-                                        job.cursor += 1;
-                                    }
-                                }
-                            }
                             last_preview = Some(frame.clone());
-                            if let Some(ref dir) = auto_save_dir {
-                                let frame_save = frame.clone();
-                                let dir = dir.clone();
-                                let evt_bg = evt.clone();
-                                tokio::spawn(async move {
-                                    if let Ok(path) =
-                                        save_frame_to_dir_async(frame_save, dir, "session".into())
-                                            .await
-                                    {
-                                        let _ = evt_bg.send(Event::PreviewSaved(path));
-                                    }
-                                });
+                            // JPEG disque : uniquement si la pose a été lancée
+                            // explicitement (persist), jamais pendant AF / aperçu focus.
+                            if persist {
+                                if let Some(ref dir) = auto_save_dir {
+                                    let frame_save = frame.clone();
+                                    let dir = dir.clone();
+                                    let evt_bg = evt.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(path) = save_frame_to_dir_async(
+                                            frame_save,
+                                            dir,
+                                            "session".into(),
+                                        )
+                                        .await
+                                        {
+                                            let _ = evt_bg.send(Event::PreviewSaved(path));
+                                        }
+                                    });
+                                }
                             }
                             emit_preview(&evt, Ok(frame));
-                            if measuring {
-                                if let Err(err) = advance_autofocus(
-                                    c,
-                                    &mut autofocus,
-                                    &mut capture,
-                                    &focusers,
-                                    &evt,
-                                )
-                                .await
-                                {
-                                    drop_autofocus(&mut autofocus, &evt, "Autofocus interrompu.");
-                                    emit_focuser_fail(&evt, err);
-                                    let _ = evt.send(Event::Exposing { active: false });
-                                }
-                            } else if finishing {
-                                let best = autofocus.as_ref().map(|job| job.best_pos);
-                                drop_autofocus(
-                                    &mut autofocus,
-                                    &evt,
-                                    &best
-                                        .map(|pos| format!("Autofocus terminé : position {pos}."))
-                                        .unwrap_or_else(|| "Autofocus terminé.".into()),
-                                );
-                                let _ = evt.send(Event::Exposing { active: false });
-                            } else if video {
+                            if video {
                                 match begin_capture(
                                     c,
                                     camera_index,
@@ -1139,6 +1232,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                                     &evt,
                                     true,
                                     false,
+                                    persist,
                                 )
                                 .await
                                 {
@@ -1158,18 +1252,12 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             if video {
                                 let _ = c.stop_exposure(camera_index).await;
                             }
-                            if autofocus.is_some() {
-                                drop_autofocus(&mut autofocus, &evt, "Autofocus interrompu.");
-                            }
                         }
                     }
-                } else if let Some((false, true, _)) = shot {
+                } else if let Some((false, true, _, _)) = shot {
                     capture = None;
                     let _ = c.stop_exposure(camera_index).await;
                     let _ = evt.send(Event::Exposing { active: false });
-                    if autofocus.is_some() {
-                        drop_autofocus(&mut autofocus, &evt, "Autofocus interrompu.");
-                    }
                     let _ = evt.send(Event::Info(
                         "Délai de pose dépassé — vérifiez l’état de la caméra.".into(),
                     ));
@@ -1183,18 +1271,17 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                     }
                     let _ = evt.send(Event::Focusers(focusers.clone()));
                 }
-                if let Err(err) = poll_autofocus_travel(
-                    c,
-                    &mut autofocus,
-                    &mut capture,
-                    &focusers,
-                    &evt,
-                )
-                .await
+                if let Err(err) =
+                    poll_autofocus_travel(c, &mut autofocus, &focusers, live_view.as_ref(), &evt)
+                        .await
                 {
-                    drop_autofocus(&mut autofocus, &evt, "Autofocus interrompu.");
+                    drop_autofocus(
+                        &mut autofocus,
+                        live_view.as_ref(),
+                        &evt,
+                        "Autofocus interrompu.",
+                    );
                     emit_focuser_fail(&evt, err);
-                    let _ = evt.send(Event::Exposing { active: false });
                 }
             }
             _ = stellarium_poll.tick() => {
@@ -1507,21 +1594,14 @@ struct Capture {
     duration: f64,
     started: Instant,
     video: bool,
-}
-
-/// Pose de contrôle après la mise au point.
-/// Une pose de jour (moins de 0,2 s) est conservée ; une pose de nuit reste bornée.
-fn focus_refresh_duration(preview_duration: f64) -> f64 {
-    if preview_duration < 0.2 {
-        preview_duration.clamp(0.001, 0.2)
-    } else {
-        preview_duration.clamp(0.4, 2.0)
-    }
+    /// true = JPEG disque autorisé (prise / session utilisateur uniquement).
+    persist: bool,
 }
 
 struct Autofocus {
     index: u8,
-    duration: f64,
+    /// Attente après arrêt du focuser avant de scorer une trame viseur.
+    settle: f64,
     targets: Vec<i32>,
     cursor: usize,
     best_pos: i32,
@@ -1537,13 +1617,13 @@ enum AfPhase {
         since: Instant,
         saw_motion: bool,
     },
-    Measure { pos: i32 },
-    Final,
+    /// Attente d’une trame live après stabilisation.
+    Measure { pos: i32, since: Instant },
 }
 
 enum TravelTick {
     None,
-    Shoot,
+    Arrived,
     Timeout,
 }
 
@@ -1562,80 +1642,77 @@ fn autofocus_targets(current: i32, step: i32, max_step: Option<i32>) -> Vec<i32>
     targets
 }
 
-fn drop_autofocus(autofocus: &mut Option<Autofocus>, evt: &Sender<Event>, message: &str) {
+fn drop_autofocus(
+    autofocus: &mut Option<Autofocus>,
+    live_view: Option<&LiveViewTask>,
+    evt: &Sender<Event>,
+    message: &str,
+) {
+    set_af_sample(live_view, false);
     if autofocus.take().is_some() {
         let _ = evt.send(Event::Autofocus { active: false });
         let _ = evt.send(Event::Info(message.to_string()));
     }
 }
 
-fn travel_tick(job: &mut Autofocus, focusers: &[FocuserStatus; 2], busy: bool) -> TravelTick {
-    let AfPhase::Travel {
-        pos,
-        since,
-        saw_motion,
-        ..
-    } = &mut job.phase
-    else {
-        return TravelTick::None;
-    };
-    if busy {
-        return TravelTick::None;
-    }
-    if since.elapsed() > Duration::from_secs(20) {
-        return TravelTick::Timeout;
-    }
-    let st = focusers.get(job.index as usize);
-    let here = st.and_then(effective_focus_position);
-    let moving = st.and_then(|s| s.is_moving) == Some(true);
-    if moving {
-        *saw_motion = true;
-        return TravelTick::None;
-    }
-    if here == Some(*pos) || *saw_motion {
-        TravelTick::Shoot
-    } else {
-        TravelTick::None
+fn set_af_sample(live_view: Option<&LiveViewTask>, want: bool) {
+    if let Some(task) = live_view {
+        task.want_af_frame.store(want, Ordering::Relaxed);
     }
 }
 
-async fn begin_af_exposure(
-    c: &AlpacaClient,
-    autofocus: &mut Option<Autofocus>,
-    capture: &mut Option<Capture>,
-    evt: &Sender<Event>,
-) -> Result<(), AlpacaError> {
-    let Some(job) = autofocus.as_ref() else {
-        return Ok(());
-    };
-    let (pos, then_final, duration, index) = match job.phase {
+fn travel_tick(job: &mut Autofocus, focusers: &[FocuserStatus; 2]) -> TravelTick {
+    match &mut job.phase {
+        AfPhase::Measure { since, .. } => {
+            if since.elapsed() > Duration::from_secs(12) {
+                TravelTick::Timeout
+            } else {
+                TravelTick::None
+            }
+        }
         AfPhase::Travel {
-            pos, then_final, ..
-        } => (pos, then_final, job.duration, job.index),
-        _ => return Ok(()),
+            pos,
+            since,
+            saw_motion,
+            ..
+        } => {
+            if since.elapsed() > Duration::from_secs(20) {
+                return TravelTick::Timeout;
+            }
+            let st = focusers.get(job.index as usize);
+            let here = st.and_then(effective_focus_position);
+            let moving = st.and_then(|s| s.is_moving) == Some(true);
+            if moving {
+                *saw_motion = true;
+                return TravelTick::None;
+            }
+            if here == Some(*pos) || *saw_motion {
+                TravelTick::Arrived
+            } else {
+                TravelTick::None
+            }
+        }
+    }
+}
+
+fn enter_af_measure(autofocus: &mut Option<Autofocus>, live_view: Option<&LiveViewTask>) {
+    let Some(job) = autofocus.as_mut() else {
+        return;
     };
-    if capture.is_some() {
-        return Ok(());
-    }
-    let cap = begin_capture(c, index, duration, true, evt, false, false).await?;
-    *capture = Some(cap);
-    if let Some(job) = autofocus.as_mut() {
-        job.phase = if then_final {
-            AfPhase::Final
-        } else {
-            AfPhase::Measure { pos }
-        };
-    }
-    let _ = evt.send(Event::Exposing { active: true });
-    Ok(())
+    let AfPhase::Travel { pos, .. } = job.phase else {
+        return;
+    };
+    job.phase = AfPhase::Measure {
+        pos,
+        since: Instant::now(),
+    };
+    set_af_sample(live_view, true);
 }
 
 async fn travel_to(
     c: &AlpacaClient,
     autofocus: &mut Option<Autofocus>,
-    capture: &mut Option<Capture>,
     focusers: &[FocuserStatus; 2],
-    evt: &Sender<Event>,
 ) -> Result<(), AlpacaError> {
     let Some(job) = autofocus.as_ref() else {
         return Ok(());
@@ -1652,7 +1729,7 @@ async fn travel_to(
         .and_then(|st| st.is_moving)
         == Some(true);
     if here == Some(pos) && !moving {
-        begin_af_exposure(c, autofocus, capture, evt).await
+        Ok(())
     } else {
         c.focuser_move(index, pos).await
     }
@@ -1661,9 +1738,7 @@ async fn travel_to(
 async fn advance_autofocus(
     c: &AlpacaClient,
     autofocus: &mut Option<Autofocus>,
-    capture: &mut Option<Capture>,
     focusers: &[FocuserStatus; 2],
-    evt: &Sender<Event>,
 ) -> Result<(), AlpacaError> {
     let Some(job) = autofocus.as_mut() else {
         return Ok(());
@@ -1679,29 +1754,92 @@ async fn advance_autofocus(
         since: Instant::now(),
         saw_motion: false,
     };
-    travel_to(c, autofocus, capture, focusers, evt).await
+    travel_to(c, autofocus, focusers).await
+}
+
+async fn on_af_arrived(
+    c: &AlpacaClient,
+    autofocus: &mut Option<Autofocus>,
+    live_view: Option<&LiveViewTask>,
+    evt: &Sender<Event>,
+) -> Result<(), AlpacaError> {
+    let then_final = matches!(
+        autofocus.as_ref().map(|j| j.phase),
+        Some(AfPhase::Travel {
+            then_final: true,
+            ..
+        })
+    );
+    if then_final {
+        let best = autofocus.as_ref().map(|job| job.best_pos);
+        drop_autofocus(
+            autofocus,
+            live_view,
+            evt,
+            &best
+                .map(|pos| format!("Autofocus terminé : position {pos}."))
+                .unwrap_or_else(|| "Autofocus terminé.".into()),
+        );
+        let _ = c;
+        Ok(())
+    } else {
+        enter_af_measure(autofocus, live_view);
+        Ok(())
+    }
+}
+
+async fn on_af_live_frame(
+    c: &AlpacaClient,
+    autofocus: &mut Option<Autofocus>,
+    focusers: &[FocuserStatus; 2],
+    frame: &PreviewFrame,
+    live_view: Option<&LiveViewTask>,
+    evt: &Sender<Event>,
+) -> Result<(), AlpacaError> {
+    let Some(job) = autofocus.as_mut() else {
+        return Ok(());
+    };
+    let AfPhase::Measure { pos, since } = job.phase else {
+        return Ok(());
+    };
+    let settle = Duration::from_secs_f64(job.settle.max(0.05));
+    if since.elapsed() < settle {
+        return Ok(());
+    }
+    let score = contrast_score(frame.width, frame.height, &frame.rgba);
+    let _ = evt.send(Event::Info(format!(
+        "Autofocus {pos} : netteté {score:.0} (viseur)."
+    )));
+    if score > job.best_score {
+        job.best_score = score;
+        job.best_pos = pos;
+    }
+    job.cursor += 1;
+    advance_autofocus(c, autofocus, focusers).await?;
+    let _ = live_view;
+    Ok(())
 }
 
 async fn poll_autofocus_travel(
     c: &AlpacaClient,
     autofocus: &mut Option<Autofocus>,
-    capture: &mut Option<Capture>,
     focusers: &[FocuserStatus; 2],
+    live_view: Option<&LiveViewTask>,
     evt: &Sender<Event>,
 ) -> Result<(), AlpacaError> {
     let tick = match autofocus.as_mut() {
-        Some(job) => travel_tick(job, focusers, capture.is_some()),
+        Some(job) => travel_tick(job, focusers),
         None => TravelTick::None,
     };
     match tick {
         TravelTick::None => Ok(()),
-        TravelTick::Shoot => begin_af_exposure(c, autofocus, capture, evt).await,
+        TravelTick::Arrived => on_af_arrived(c, autofocus, live_view, evt).await,
         TravelTick::Timeout => {
             if let Some(job) = autofocus.as_ref() {
                 let _ = c.focuser_halt(job.index).await;
             }
             Err(AlpacaError::Other(
-                "Le focuser n’a pas atteint la position d’autofocus.".into(),
+                "Autofocus : délai dépassé (focuser ou trame viseur).".into(),
             ))
         }
     }
@@ -1715,6 +1853,7 @@ async fn begin_capture(
     evt: &Sender<Event>,
     video: bool,
     announce: bool,
+    persist: bool,
 ) -> Result<Capture, AlpacaError> {
     let cam = camera.min(1);
     let _ = c.stop_exposure(cam).await;
@@ -1733,6 +1872,7 @@ async fn begin_capture(
         duration: duration_s,
         started: Instant::now(),
         video,
+        persist,
     })
 }
 
@@ -1839,9 +1979,25 @@ fn emit_preview(evt: &Sender<Event>, result: Result<PreviewFrame, AlpacaError>) 
 
 struct LiveViewTask {
     stop: tokio::sync::watch::Sender<bool>,
+    exposure: tokio::sync::watch::Sender<f64>,
+    ae_enabled: tokio::sync::watch::Sender<bool>,
     join: tokio::task::JoinHandle<()>,
     /// `true` = la vue `iscope_*` tourne sur le JSON-RPC principal (4700).
     stop_main_view: bool,
+    /// Demande une copie de trame au worker (autofocus).
+    want_af_frame: Arc<AtomicBool>,
+}
+
+fn sanitize_live_exposure(duration_s: f64) -> f64 {
+    if duration_s.is_finite() {
+        duration_s.clamp(0.001, 2.0)
+    } else {
+        0.002
+    }
+}
+
+fn live_exp_ms(duration_s: f64) -> u32 {
+    (sanitize_live_exposure(duration_s) * 1000.0).round() as u32
 }
 
 async fn start_live_view_session(
@@ -1850,27 +2006,58 @@ async fn start_live_view_session(
     ip: &str,
     camera_index: u8,
     interop_pem: Option<std::path::PathBuf>,
+    duration_s: f64,
+    auto_exposure: bool,
+    ae_apply_tx: tokio::sync::mpsc::UnboundedSender<WorkerMsg>,
     evt: &Sender<Event>,
 ) -> Result<(), JsonRpcError> {
     stop_live_view(live_view, main_rpc, evt).await;
     let wide = camera_index >= 1;
+    let duration_s = sanitize_live_exposure(duration_s);
+    let exp_ms = live_exp_ms(duration_s);
     if !wide {
         let rpc = main_rpc.ok_or_else(|| {
             JsonRpcError::Other("JSON-RPC 4700 indisponible pour le viseur télé.".into())
         })?;
         rpc.start_view("star").await?;
+        let _ = rpc.prepare_daytime_live(exp_ms, 0).await;
     }
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (exp_tx, exp_rx) = tokio::sync::watch::channel(duration_s);
+    let (ae_tx, ae_rx) = tokio::sync::watch::channel(auto_exposure);
+    let want_af_frame = Arc::new(AtomicBool::new(false));
+    let want_af_bg = Arc::clone(&want_af_frame);
     let evt_bg = evt.clone();
     let ip = ip.to_string();
     let join = tokio::spawn(async move {
-        run_live_view_loop(ip, wide, interop_pem, stop_rx, evt_bg).await;
+        run_live_view_loop(
+            ip,
+            wide,
+            interop_pem,
+            duration_s,
+            auto_exposure,
+            exp_rx,
+            ae_rx,
+            stop_rx,
+            want_af_bg,
+            ae_apply_tx,
+            evt_bg,
+        )
+        .await;
     });
     *live_view = Some(LiveViewTask {
         stop: stop_tx,
+        exposure: exp_tx,
+        ae_enabled: ae_tx,
         join,
         stop_main_view: !wide,
+        want_af_frame,
     });
+    let optic = if wide { "grand-angle" } else { "téléobjectif" };
+    let ae_txt = if auto_exposure { "AE on" } else { "AE off" };
+    let _ = evt.send(Event::Info(format!(
+        "Viseur {optic} : {exp_ms} ms · {ae_txt}."
+    )));
     Ok(())
 }
 
@@ -1959,9 +2146,18 @@ async fn run_live_view_loop(
     ip: String,
     wide: bool,
     interop_pem: Option<std::path::PathBuf>,
+    initial_exposure_s: f64,
+    initial_ae: bool,
+    mut exposure: tokio::sync::watch::Receiver<f64>,
+    mut ae_enabled: tokio::sync::watch::Receiver<bool>,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    want_af_frame: Arc<AtomicBool>,
+    ae_apply_tx: tokio::sync::mpsc::UnboundedSender<WorkerMsg>,
     evt: Sender<Event>,
 ) {
+    let mut applied_exp_s = sanitize_live_exposure(initial_exposure_s);
+    let mut ae = AutoExposure::new(live_exp_ms(applied_exp_s), 0);
+    ae.set_enabled(initial_ae);
     // Grand-angle = second imageur (4702 + 4804), pas le flux télé 4800.
     let wide_rpc = if wide {
         match JsonRpcClient::connect_with(
@@ -1981,6 +2177,9 @@ async fn run_live_view_loop(
                         "Viseur grand-angle : start_view ignoré ({err}) — essai flux 4804."
                     )));
                 }
+                let _ = rpc
+                    .prepare_daytime_live(live_exp_ms(applied_exp_s), 0)
+                    .await;
                 Some(rpc)
             }
             Err(err) => {
@@ -2052,13 +2251,69 @@ async fn run_live_view_loop(
                     break;
                 }
             }
+            _ = ae_enabled.changed() => {
+                let on = *ae_enabled.borrow();
+                ae.set_enabled(on);
+                let _ = evt.send(Event::LiveAeStatus {
+                    exp_ms: ae.exp_ms,
+                    gain: ae.gain,
+                    mean: ae.last_mean(),
+                    enabled: on,
+                });
+                let _ = evt.send(Event::Info(if on {
+                    "Auto-exposition viseur activée.".into()
+                } else {
+                    "Auto-exposition viseur coupée — pose manuelle.".into()
+                }));
+            }
+            _ = exposure.changed() => {
+                let next = sanitize_live_exposure(*exposure.borrow());
+                if (next - applied_exp_s).abs() > 1e-6 {
+                    applied_exp_s = next;
+                    ae.set_exposure_s(next);
+                    if let Some(rpc) = wide_rpc.as_ref() {
+                        let _ = rpc
+                            .prepare_daytime_live(live_exp_ms(applied_exp_s), ae.gain)
+                            .await;
+                    } else if !ae.enabled() {
+                        let _ = ae_apply_tx.send(WorkerMsg::LiveAeApply {
+                            exp_ms: live_exp_ms(applied_exp_s),
+                            gain: ae.gain,
+                        });
+                    }
+                }
+            }
             result = client.next_image_frame() => {
                 match result {
                     Ok(raw) => {
                         let w = raw.width;
                         let h = raw.height;
                         let img_type = raw.img_type;
-                        match tokio::task::spawn_blocking(move || frame_to_preview(&raw)).await {
+                        let mean = measure_raw_mean(&raw);
+                        if let Some(mean) = mean {
+                            if let Some((exp_ms, gain)) = ae.on_mean(mean) {
+                                applied_exp_s = sanitize_live_exposure(exp_ms as f64 / 1000.0);
+                                if let Some(rpc) = wide_rpc.as_ref() {
+                                    let _ = rpc.prepare_daytime_live(exp_ms, gain).await;
+                                } else {
+                                    let _ = ae_apply_tx.send(WorkerMsg::LiveAeApply { exp_ms, gain });
+                                }
+                                let _ = evt.send(Event::LiveAeStatus {
+                                    exp_ms,
+                                    gain,
+                                    mean,
+                                    enabled: ae.enabled(),
+                                });
+                                debug!(
+                                    "viseur AE → {exp_ms} ms · gain {gain} · mean={mean:.3}"
+                                );
+                            } else if got_frame {
+                                // Rafraîchir le niveau de temps en temps même sans change.
+                            }
+                        }
+                        match tokio::task::spawn_blocking(move || frame_to_preview(&raw, wide))
+                            .await
+                        {
                             Ok(Ok(frame)) => {
                                 if !got_frame {
                                     got_frame = true;
@@ -2070,6 +2325,16 @@ async fn run_live_view_loop(
                                         "Viseur {optic} : image {}×{}.",
                                         frame.width, frame.height
                                     )));
+                                    let _ = evt.send(Event::LiveAeStatus {
+                                        exp_ms: ae.exp_ms,
+                                        gain: ae.gain,
+                                        mean: mean.unwrap_or(0.0),
+                                        enabled: ae.enabled(),
+                                    });
+                                }
+                                if want_af_frame.load(Ordering::Relaxed) {
+                                    let _ = ae_apply_tx
+                                        .send(WorkerMsg::LiveFrame(frame.clone()));
                                 }
                                 let _ = evt.send(Event::Preview(frame));
                             }
@@ -2135,16 +2400,6 @@ fn emit_cmd_fail(evt: &Sender<Event>, err: AlpacaError) {
 
 #[cfg(test)]
 mod tests {
-    use super::focus_refresh_duration;
-
-    #[test]
-    fn day_preview_stays_short_and_night_preview_stays_bounded() {
-        assert!((focus_refresh_duration(0.008) - 0.008).abs() < 1e-9);
-        assert!((focus_refresh_duration(1.0) - 1.0).abs() < 1e-9);
-        assert!((focus_refresh_duration(10.0) - 2.0).abs() < 1e-9);
-        assert!((focus_refresh_duration(0.3) - 0.4).abs() < 1e-9);
-    }
-
     #[test]
     fn autofocus_walks_three_steps_each_side_inside_the_range() {
         assert_eq!(

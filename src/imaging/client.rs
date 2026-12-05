@@ -43,18 +43,9 @@ pub struct RawFrame {
 pub struct ImagingClient {
     stream: TcpStream,
     next_id: u32,
-    port: u16,
 }
 
 impl ImagingClient {
-    pub async fn connect(ip: &str) -> Result<Self, ImagingError> {
-        Self::connect_port(ip, IMAGE_PORT).await
-    }
-
-    pub async fn connect_wide(ip: &str) -> Result<Self, ImagingError> {
-        Self::connect_port(ip, WIDE_IMAGE_PORT).await
-    }
-
     pub async fn connect_port(ip: &str, port: u16) -> Result<Self, ImagingError> {
         let addr = format!("{ip}:{port}");
         let stream = timeout(Duration::from_secs(5), TcpStream::connect(&addr))
@@ -65,12 +56,7 @@ impl ImagingClient {
         Ok(Self {
             stream,
             next_id: 1,
-            port,
         })
-    }
-
-    pub fn port(&self) -> u16 {
-        self.port
     }
 
     pub async fn begin_streaming(&mut self) -> Result<(), ImagingError> {

@@ -83,7 +83,23 @@ fn decode_jpeg(bytes: &[u8]) -> Result<PreviewFrame, AlpacaError> {
     })
 }
 
-/// Bayer 16-bit du flux TCP 4800 (`begin_streaming`, img_type=1).
+/// Phase CFA télé (GRBG) — `debayer_pattern: "GR"` / COLOR_BAYER_GRBG2BGR.
+pub fn bayer_tele() -> BayerPhase {
+    BayerPhase {
+        offset_x: 1,
+        offset_y: 0,
+    }
+}
+
+/// Phase CFA grand-angle S30 (RGGB) — `debayer_pattern: "RG"`.
+pub fn bayer_wide() -> BayerPhase {
+    BayerPhase {
+        offset_x: 0,
+        offset_y: 0,
+    }
+}
+
+/// Bayer 16-bit du flux TCP 4800/4804 (`begin_streaming`, img_type=1).
 ///
 /// Contrairement à Alpaca ImageBytes (column-major), le payload SeeStar est
 /// row-major (`reshape(height, width)`), comme NumPy / OpenCV.
@@ -92,6 +108,7 @@ pub fn decode_live_bayer_u16_endian(
     height: u32,
     payload: &[u8],
     big_endian: bool,
+    phase: BayerPhase,
 ) -> Result<PreviewFrame, AlpacaError> {
     if width == 0 || height == 0 {
         return Err(AlpacaError::Preview(
@@ -117,11 +134,6 @@ pub fn decode_live_bayer_u16_endian(
             v as f32
         })
         .collect();
-    // Phase GRBG (même que ImageBytes Alpaca / COLOR_BAYER_GRBG2BGR).
-    let phase = BayerPhase {
-        offset_x: 1,
-        offset_y: 0,
-    };
     let (w, h, rgba) = debayer_preview(
         width as usize,
         height as usize,
@@ -317,10 +329,17 @@ fn stretch_window(samples: &[f32]) -> (f32, f32) {
         return (0.0, 1.0);
     }
     finite.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let lo = percentile(&finite, 0.01);
-    let hi = percentile(&finite, 0.99);
+    // Viseur de jour : percentiles plus larges pour ne pas cramer les hautes lumières.
+    let lo = percentile(&finite, 0.005);
+    let hi = percentile(&finite, 0.998);
     let span = hi - lo;
-    let peak = hi.max(0.0);
+    let peak = finite.last().copied().unwrap_or(hi).max(0.0);
+    let sat_cut = peak * 0.92;
+    let sat_frac = if peak > 100.0 {
+        finite.iter().filter(|&&v| v >= sat_cut).count() as f32 / finite.len() as f32
+    } else {
+        0.0
+    };
     let flat = span < 1.0 || (peak > 0.0 && span < peak * 0.02);
     if flat {
         // Une plage plate et haute (pose de jour saturée) doit rester claire, pas noire.
@@ -332,6 +351,10 @@ fn stretch_window(samples: &[f32]) -> (f32, f32) {
             1.0
         };
         return (0.0, full.max(1.0));
+    }
+    // Scène très saturée (fenêtre / ciel) : ancrer hi au pic pour limiter le blanc écrasé.
+    if sat_frac > 0.08 {
+        return (lo, (peak - lo).max(1.0));
     }
     (lo, span.max(1.0))
 }
@@ -729,7 +752,7 @@ mod tests {
         for v in [0u16, 4000, 0, 0] {
             payload.extend_from_slice(&v.to_le_bytes());
         }
-        let frame = decode_live_bayer_u16_endian(2, 2, &payload, false).unwrap();
+        let frame = decode_live_bayer_u16_endian(2, 2, &payload, false, bayer_tele()).unwrap();
         assert_eq!((frame.width, frame.height), (2, 2));
         // Pixel (1,0) = rouge CFA.
         let pix = &frame.rgba[4..7];

@@ -116,6 +116,20 @@ impl JsonRpcClient {
         }
     }
 
+    /// Pose continue courte + gain bas pour le viseur de jour (surtout grand-angle).
+    pub async fn prepare_daytime_live(&self, exp_ms: u32, gain: i32) -> Result<(), JsonRpcError> {
+        let _ = self
+            .call("set_control_value", Some(json!(["gain", gain])))
+            .await;
+        let _ = self
+            .call(
+                "set_setting",
+                Some(json!({ "exp_ms": { "continuous": exp_ms } })),
+            )
+            .await;
+        Ok(())
+    }
+
     pub async fn stop_view(&self) -> Result<(), JsonRpcError> {
         let _ = self.call("iscope_stop_view", None).await;
         Ok(())

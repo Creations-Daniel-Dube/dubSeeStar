@@ -69,7 +69,6 @@ struct Shared {
 /// Connexion persistante au port de contrôle (commandes + événements).
 pub struct JsonRpcClient {
     shared: Arc<Shared>,
-    control_port: u16,
     _reader: JoinHandle<()>,
     _keepalive: JoinHandle<()>,
 }
@@ -90,10 +89,6 @@ impl Default for ConnectOptions {
 }
 
 impl JsonRpcClient {
-    pub async fn connect(ip: &str) -> Result<Self, JsonRpcError> {
-        Self::connect_with(ip, ConnectOptions::default()).await
-    }
-
     pub async fn connect_with(ip: &str, opts: ConnectOptions) -> Result<Self, JsonRpcError> {
         let port = if opts.control_port == 0 {
             CONTROL_PORT
@@ -121,7 +116,6 @@ impl JsonRpcClient {
         let reader = spawn_reader(read, Arc::clone(&shared));
         let client = Self {
             shared: Arc::clone(&shared),
-            control_port: port,
             _reader: reader,
             _keepalive: spawn_keepalive(Arc::clone(&shared)),
         };
@@ -142,10 +136,6 @@ impl JsonRpcClient {
         client.shared.ready.store(true, Ordering::SeqCst);
         info!("JSON-RPC session prête sur {addr}");
         Ok(client)
-    }
-
-    pub fn control_port(&self) -> u16 {
-        self.control_port
     }
 
     async fn negotiate_auth(

@@ -6,9 +6,8 @@ mod types;
 pub use client::{classify_connect_error, AlpacaClient, CameraExtras, ConnectKind};
 pub use discovery::{discover, DiscoveredDevice};
 pub use preview::{
-    contrast_score, decode_live_bayer_u16_endian, decode_preview, save_preview_jpeg,
-    PreviewFrame,
-    PreviewSource,
+    bayer_tele, bayer_wide, contrast_score, decode_live_bayer_u16_endian, decode_preview,
+    save_preview_jpeg, PreviewFrame, PreviewSource,
 };
 
 /// Champ de vision S30 Pro (degré, grand côté image).

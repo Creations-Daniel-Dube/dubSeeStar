@@ -103,7 +103,7 @@ pub const FOCUS_MISSING: &str =
 pub const FOCUS_DISCONNECTED: &str = "Connectez le télescope pour commander la mise au point.";
 pub const FOCUS_POS_UNKNOWN: &str = "Le firmware ne fournit pas la position.";
 pub const FOCUS_HINT: &str =
-    "Réglage manuel. Utilisez le viseur temps réel (JSON-RPC) ou une pose courte Alpaca pour juger la mise au point.";
+    "Réglage manuel sur le viseur temps réel uniquement — aucune prise de vue Alpaca.";
 pub const FOCUS_RELATIVE: &str = "Focuser relatif : chaque pas s’ajoute à la position courante.";
 pub const FOCUS_MAX: &str = "Course max";
 
@@ -130,9 +130,9 @@ pub const SAVE_SETTINGS: &str = "Enregistrer";
 pub const DURATION_FROM_SETTINGS: &str =
     "La même durée est mémorisée dans Réglages. Entre 1 ms et 30 s.";
 pub const DURATION_SETTINGS_HINT: &str =
-    "Poses d’essai et aperçu après la mise au point. 1/1000, 8 ms ou 0,25 — entre 1 ms et 30 s.";
+    "Poses d’essai / session uniquement. 1/1000, 8 ms ou 0,25 — entre 1 ms et 30 s.";
 pub const AUTOFOCUS_HINT: &str =
-    "Sept poses autour de la position courante, avec le pas affiché. Chaque essai dure au plus 1 s.";
+    "Sept positions autour du focus courant, scorées sur le viseur (démarre le Live si besoin). Aucun JPEG.";
 pub const TRIALS_INTRO: &str =
     "Optique, pointage, mise au point et pose d’essai : ces commandes parlent déjà au SeeStar.";
 
@@ -147,7 +147,7 @@ pub const DEW_HEATER_STATE_OFF: &str = "Antibuée : éteinte";
 pub const SAVE_DIR: &str = "Images";
 pub const SAVE_DIR_FIELD: &str = "Dossier de sauvegarde";
 pub const SAVE_DIR_HINT: &str =
-    "Les JPEG d’aperçu et de session y sont écrits (bouton Enregistrer ou session auto).";
+    "JPEG uniquement pour les prises / sessions que vous lancez, ou via Enregistrer. Jamais pendant le focus ni le viseur.";
 pub const SAVE_DIR_BROWSE: &str = "Choisir un dossier";
 pub const SAVE_PREVIEW: &str = "Enregistrer l’aperçu";
 pub const SYNC_MOUNT: &str = "Sync monture (Stellarium → SeeStar)";
@@ -179,8 +179,11 @@ pub const LIVE_VIEW: &str = "Viseur temps réel";
 pub const LIVE_VIEW_START: &str = "Démarrer le viseur";
 pub const LIVE_VIEW_STOP: &str = "Arrêter le viseur";
 pub const LIVE_VIEW_HINT: &str =
-    "Télé : TCP 4800 · Grand-angle : TCP 4804 (+ JSON-RPC 4702). Suit l’optique sélectionnée. Arrête les poses Alpaca en boucle.";
+    "Télé : TCP 4800 · Grand-angle : TCP 4804. Pose initiale = temps choisi plus haut. Suit l’optique.";
 pub const LIVE_VIEW_ACTIVE: &str = "Viseur en cours";
+pub const LIVE_VIEW_AE: &str = "Auto-exposition";
+pub const LIVE_VIEW_AE_HINT: &str =
+    "Ajuste pose continue et gain selon la luminosité des trames (pas d’AGC firmware).";
 pub const START_SESSION: &str = "Démarrer la session";
 pub const STOP_SESSION: &str = "Arrêter la session";
 pub const RECENTER: &str = "Recentrage";
@@ -211,7 +214,7 @@ pub const LANDSCAPE_PHOTO: &str = "Photo";
 pub const LANDSCAPE_VIDEO: &str = "Live";
 pub const LANDSCAPE_PHOTO_HINT: &str = "Une pose, puis l’aperçu.";
 pub const LANDSCAPE_VIDEO_HINT: &str =
-    "Live view : poses courtes en boucle. Aucun fichier vidéo n’est enregistré (JPEG session si dossier défini).";
+    "Live Alpaca : poses courtes en boucle à l’écran uniquement — aucun JPEG écrit.";
 pub const LANDSCAPE_EXPOSURE_HINT: &str =
     "Fraction (1/125), millisecondes (8 ms) ou secondes (0,25). Entre 1 ms et 2 s.";
 pub const LANDSCAPE_RANGE: &str = "Temps de pose de jour : entre 1 ms et 2 s.";
