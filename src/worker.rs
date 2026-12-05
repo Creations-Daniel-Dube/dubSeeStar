@@ -116,7 +116,37 @@ pub enum Event {
     LiveView { active: bool },
 }
 
+/// Résultats des tâches longues renvoyés au dispatcher (seul propriétaire de l’état).
+enum WorkerMsg {
+    ConnectOk {
+        gen: u64,
+        ip: String,
+        port: u16,
+        telescope: String,
+        camera: String,
+        server: String,
+        client: AlpacaClient,
+        cameras: [CameraStatus; 2],
+        focusers: [FocuserStatus; 2],
+        status: TelescopeStatus,
+        interop_pem: Option<std::path::PathBuf>,
+        jsonrpc: Option<JsonRpcClient>,
+    },
+    ConnectFail {
+        gen: u64,
+    },
+    StellariumReady {
+        gen: u64,
+        port: u16,
+        client: StellariumClient,
+    },
+    StellariumFailed {
+        gen: u64,
+    },
+}
+
 pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
+    let (internal_tx, mut internal_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerMsg>();
     let mut client: Option<AlpacaClient> = None;
     let mut jsonrpc: Option<JsonRpcClient> = None;
     let mut connected_ip: Option<String> = None;
@@ -139,6 +169,9 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
     let mut stellarium_ready = false;
     let mut last_sky: Option<SkyObject> = None;
     let mut pending_jog_alt: Option<f64> = None;
+    let mut connecting = false;
+    let mut connect_gen: u64 = 0;
+    let mut stellarium_gen: u64 = 0;
 
     loop {
         let jog_deadline = jog.as_ref().map(|j| j.until);
@@ -148,109 +181,61 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                 match cmd {
                     Command::Scan { extra_ip } => {
                         let _ = evt.send(Event::ScanStarted);
-                        let extra = extra_ip.clone();
-                        let devices = discover(extra.as_deref()).await;
-                        if devices.is_empty() {
-                            let _ = evt.send(Event::Info(
-                                "Aucun appareil Alpaca n’a répondu. Vous pouvez saisir l’IP manuellement.".into(),
-                            ));
-                        }
-                        let _ = evt.send(Event::ScanFinished { devices });
+                        let evt_bg = evt.clone();
+                        tokio::spawn(async move {
+                            let devices = discover(extra_ip.as_deref()).await;
+                            if devices.is_empty() {
+                                let _ = evt_bg.send(Event::Info(
+                                    "Aucun appareil Alpaca n’a répondu. Vous pouvez saisir l’IP manuellement.".into(),
+                                ));
+                            }
+                            let _ = evt_bg.send(Event::ScanFinished { devices });
+                        });
                     }
                     Command::Connect {
                         ip,
                         port,
                         interop_pem,
                     } => {
-                        let _ = evt.send(Event::Connecting { ip: ip.clone(), port });
-                        match AlpacaClient::new(&ip, port) {
-                            Ok(c) => match c.connect_devices().await {
-                                Ok((telescope, camera)) => {
-                                    let server = c
-                                        .server_description()
-                                        .await
-                                        .ok()
-                                        .map(|d| {
-                                            format!(
-                                                "{} {}",
-                                                d.server_name,
-                                                d.manufacturer_version
-                                            )
-                                            .trim()
-                                            .to_string()
-                                        })
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or_else(|| format!("{ip}:{port}"));
-                                    info!("Connecté à {server}");
-                                    connected_ip = Some(ip.clone());
-                                    let _ = evt.send(Event::Connected {
-                                        ip: ip.clone(),
-                                        port,
-                                        telescope,
-                                        camera,
-                                        server,
-                                    });
-                                    if let Ok(st) = c.get_bool("telescope/0/connected").await {
-                                        let _ = st;
-                                    }
-                                    cameras = c.connect_cameras().await;
-                                    let _ = evt.send(Event::Cameras(cameras.clone()));
-                                    camera_index = 0;
-                                    let _ = evt.send(Event::Optics { index: 0 });
-                                    let n_cam = cameras.iter().filter(|c| c.present).count();
-                                    let _ = evt.send(Event::Info(format!(
-                                        "{n_cam} caméra(s) Alpaca : téléobjectif=0{}.",
-                                        if cameras[1].present {
-                                            ", grand-angle=1"
-                                        } else {
-                                            ""
-                                        }
-                                    )));
-                                    let mut status = c.poll_status(camera_index).await;
-                                    status.telescope_name.clear();
-                                    let _ = evt.send(Event::Status(status));
-                                    focusers = c.connect_focusers().await;
-                                    let n = focusers.iter().filter(|f| f.present).count();
-                                    let _ = evt.send(Event::Focusers(focusers.clone()));
-                                    if n == 0 {
-                                        let _ = evt.send(Event::Info(
-                                            "Aucun focuser Alpaca n’a répondu (focuser/0 et /1)."
-                                                .into(),
-                                        ));
-                                    } else {
-                                        let _ = evt.send(Event::Info(format!(
-                                            "{n} focuser(s) Alpaca prêt(s)."
-                                        )));
-                                    }
-                                    client = Some(c);
-                                    interop_pem_path = interop_pem
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(std::path::PathBuf::from)
-                                        .or_else(|| {
-                                            crate::jsonrpc::discover_interop_pem(None)
-                                        });
-                                    attach_jsonrpc(
-                                        &ip,
-                                        interop_pem_path
-                                            .as_ref()
-                                            .map(|p| p.display().to_string())
-                                            .as_deref(),
-                                        &mut jsonrpc,
-                                        &evt,
-                                    )
-                                    .await;
-                                }
-                                Err(err) => {
-                                    emit_connect_fail(&evt, &err);
-                                    client = None;
-                                }
-                            },
-                            Err(err) => emit_connect_fail(&evt, &err),
+                        if connecting {
+                            let _ = evt.send(Event::Info(
+                                "Connexion déjà en cours…".into(),
+                            ));
+                            continue;
                         }
+                        connecting = true;
+                        connect_gen = connect_gen.wrapping_add(1);
+                        let gen = connect_gen;
+                        let _ = evt.send(Event::Connecting { ip: ip.clone(), port });
+                        let evt_bg = evt.clone();
+                        let tx = internal_tx.clone();
+                        tokio::spawn(async move {
+                            match connect_session(ip, port, interop_pem, &evt_bg).await {
+                                Ok(ok) => {
+                                    let _ = tx.send(WorkerMsg::ConnectOk {
+                                        gen,
+                                        ip: ok.ip,
+                                        port: ok.port,
+                                        telescope: ok.telescope,
+                                        camera: ok.camera,
+                                        server: ok.server,
+                                        client: ok.client,
+                                        cameras: ok.cameras,
+                                        focusers: ok.focusers,
+                                        status: ok.status,
+                                        interop_pem: ok.interop_pem,
+                                        jsonrpc: ok.jsonrpc,
+                                    });
+                                }
+                                Err(()) => {
+                                    let _ = tx.send(WorkerMsg::ConnectFail { gen });
+                                }
+                            }
+                        });
                     }
                     Command::Disconnect => {
+                        connect_gen = connect_gen.wrapping_add(1);
+                        connecting = false;
                         if let Some(j) = jog.take() {
                             if let Some(c) = client.as_ref() {
                                 let _ = c.move_axis(j.axis, 0.0).await;
@@ -532,20 +517,23 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                         }
                     }
                     Command::SavePreview { dir, prefix } => {
-                        let Some(frame) = last_preview.as_ref() else {
+                        let Some(frame) = last_preview.clone() else {
                             let _ = evt.send(Event::Info(
                                 "Aucun aperçu en mémoire à enregistrer.".into(),
                             ));
                             continue;
                         };
-                        match save_frame_to_dir(frame, &dir, &prefix) {
-                            Ok(path) => {
-                                let _ = evt.send(Event::PreviewSaved(path));
+                        let evt_bg = evt.clone();
+                        tokio::spawn(async move {
+                            match save_frame_to_dir_async(frame, dir, prefix).await {
+                                Ok(path) => {
+                                    let _ = evt_bg.send(Event::PreviewSaved(path));
+                                }
+                                Err(msg) => {
+                                    let _ = evt_bg.send(Event::HttpError(msg));
+                                }
                             }
-                            Err(msg) => {
-                                let _ = evt.send(Event::HttpError(msg));
-                            }
-                        }
+                        });
                     }
                     Command::SetAutoSave { dir } => {
                         auto_save_dir = dir.filter(|d| !d.trim().is_empty());
@@ -645,110 +633,32 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                         patch_config,
                     } => {
                         let port = if port == 0 { DEFAULT_PORT } else { port };
+                        stellarium_ready = false;
+                        stellarium = None;
+                        stellarium_gen = stellarium_gen.wrapping_add(1);
+                        let gen = stellarium_gen;
                         let _ = evt.send(Event::Stellarium {
                             state: StellariumState::Starting,
                             detail: format!("Remote Control :{port}"),
                         });
-                        let mut need_relaunch = false;
-                        if patch_config {
-                            match stellarium::ensure_remote_control_autostart() {
-                                Some(patch) if patch.changed => {
-                                    need_relaunch = true;
-                                    let _ = evt.send(Event::Info(format!(
-                                        "Stellarium : plugin Remote Control activé dans {} — redémarrage requis.",
-                                        patch.path.display()
-                                    )));
-                                }
-                                Some(patch) => {
-                                    let _ = evt.send(Event::Info(format!(
-                                        "Stellarium : Remote Control déjà configuré ({})",
-                                        patch.path.display()
-                                    )));
-                                }
-                                None => {
-                                    let _ = evt.send(Event::Info(
-                                        "Stellarium : config.ini introuvable — activez Remote Control manuellement.".into(),
-                                    ));
-                                }
-                            }
-                        }
-                        match StellariumClient::new("127.0.0.1", port) {
-                            Ok(sc) => {
-                                let already = !need_relaunch && sc.ping().await.is_ok();
-                                if already {
-                                    stellarium = Some(sc);
-                                    stellarium_ready = true;
-                                    let _ = evt.send(Event::Stellarium {
-                                        state: StellariumState::Ready,
-                                        detail: format!("localhost:{port}"),
-                                    });
-                                    let _ = evt.send(Event::Info(
-                                        "Stellarium Remote Control prêt.".into(),
-                                    ));
-                                } else if let Some(exe) =
-                                    stellarium::resolve_executable(&exe_path)
-                                {
-                                    if need_relaunch || sc.ping().await.is_err() {
-                                        let _ = evt.send(Event::Info(
-                                            "Fermeture de Stellarium pour recharger le plugin…".into(),
-                                        ));
-                                        stellarium::terminate_stellarium_processes();
-                                        tokio::time::sleep(Duration::from_millis(800)).await;
-                                    }
-                                    let _ = evt.send(Event::Info(format!(
-                                        "Lancement de Stellarium : {}",
-                                        exe.display()
-                                    )));
-                                    if let Err(err) = stellarium::launch(&exe) {
-                                        stellarium_ready = false;
-                                        let _ = evt.send(Event::Stellarium {
-                                            state: StellariumState::Offline,
-                                            detail: err.to_string(),
-                                        });
-                                        continue;
-                                    }
-                                    let _ = evt.send(Event::StellariumSpawned);
-                                    let mut ok = false;
-                                    for _ in 0..60 {
-                                        tokio::time::sleep(Duration::from_millis(500)).await;
-                                        if sc.ping().await.is_ok() {
-                                            ok = true;
-                                            break;
-                                        }
-                                    }
-                                    if ok {
-                                        stellarium = Some(sc);
-                                        stellarium_ready = true;
-                                        let _ = evt.send(Event::Stellarium {
-                                            state: StellariumState::Ready,
-                                            detail: format!("localhost:{port}"),
-                                        });
-                                        let _ = evt.send(Event::Info(
-                                            "Stellarium Remote Control prêt.".into(),
-                                        ));
-                                    } else {
-                                        stellarium_ready = false;
-                                        let _ = evt.send(Event::Stellarium {
-                                            state: StellariumState::Offline,
-                                            detail: "Remote Control ne répond pas sur :8090. Dans Stellarium : Plugins → Remote Control → charger au démarrage + Server autostart.".into(),
-                                        });
-                                    }
-                                } else {
-                                    stellarium_ready = false;
-                                    let _ = evt.send(Event::Stellarium {
-                                        state: StellariumState::Offline,
-                                        detail: "stellarium.exe introuvable — indiquez le chemin dans Réglages.".into(),
+                        let evt_bg = evt.clone();
+                        let tx = internal_tx.clone();
+                        tokio::spawn(async move {
+                            match ensure_stellarium_session(exe_path, port, patch_config, &evt_bg)
+                                .await
+                            {
+                                Ok(sc) => {
+                                    let _ = tx.send(WorkerMsg::StellariumReady {
+                                        gen,
+                                        port,
+                                        client: sc,
                                     });
                                 }
+                                Err(()) => {
+                                    let _ = tx.send(WorkerMsg::StellariumFailed { gen });
+                                }
                             }
-                            Err(err) => {
-                                stellarium_ready = false;
-                                let _ = evt.send(Event::Stellarium {
-                                    state: StellariumState::Offline,
-                                    detail: err.to_string(),
-                                });
-                            }
-                        }
+                        });
                     }
                     Command::StellariumFocus { target } => {
                         let Some(sc) = stellarium.as_ref() else {
@@ -1036,6 +946,103 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                     }
                 }
             }
+            msg = internal_rx.recv() => {
+                let Some(msg) = msg else { break; };
+                match msg {
+                    WorkerMsg::ConnectOk {
+                        gen,
+                        ip,
+                        port,
+                        telescope,
+                        camera,
+                        server,
+                        client: c,
+                        cameras: cams,
+                        focusers: foc,
+                        status,
+                        interop_pem,
+                        jsonrpc: rpc,
+                    } => {
+                        if gen != connect_gen {
+                            info!("Connexion ignorée (génération obsolète).");
+                            continue;
+                        }
+                        connecting = false;
+                        stop_live_view(&mut live_view, jsonrpc.as_ref(), &evt).await;
+                        if let Some(old) = client.take() {
+                            old.disconnect_devices().await;
+                        }
+                        cameras = cams;
+                        focusers = foc;
+                        camera_index = 0;
+                        connected_ip = Some(ip.clone());
+                        interop_pem_path = interop_pem;
+                        jsonrpc = rpc;
+                        client = Some(c);
+                        // Connected seulement après installation du client (évite Goto trop tôt).
+                        let _ = evt.send(Event::Connected {
+                            ip,
+                            port,
+                            telescope,
+                            camera,
+                            server,
+                        });
+                        let _ = evt.send(Event::Cameras(cameras.clone()));
+                        let _ = evt.send(Event::Optics { index: 0 });
+                        let n_cam = cameras.iter().filter(|cam| cam.present).count();
+                        let _ = evt.send(Event::Info(format!(
+                            "{n_cam} caméra(s) Alpaca : téléobjectif=0{}.",
+                            if cameras[1].present {
+                                ", grand-angle=1"
+                            } else {
+                                ""
+                            }
+                        )));
+                        let _ = evt.send(Event::Status(status));
+                        let n = focusers.iter().filter(|f| f.present).count();
+                        let _ = evt.send(Event::Focusers(focusers.clone()));
+                        if n == 0 {
+                            let _ = evt.send(Event::Info(
+                                "Aucun focuser Alpaca n’a répondu (focuser/0 et /1).".into(),
+                            ));
+                        } else {
+                            let _ = evt.send(Event::Info(format!(
+                                "{n} focuser(s) Alpaca prêt(s)."
+                            )));
+                        }
+                    }
+                    WorkerMsg::ConnectFail { gen } => {
+                        if gen == connect_gen {
+                            connecting = false;
+                        }
+                    }
+                    WorkerMsg::StellariumReady {
+                        gen,
+                        port,
+                        client: sc,
+                    } => {
+                        if gen != stellarium_gen {
+                            continue;
+                        }
+                        stellarium = Some(sc);
+                        stellarium_ready = true;
+                        let _ = evt.send(Event::Stellarium {
+                            state: StellariumState::Ready,
+                            detail: format!("localhost:{port}"),
+                        });
+                        let _ = evt.send(Event::Info(
+                            "Stellarium Remote Control prêt.".into(),
+                        ));
+                    }
+                    WorkerMsg::StellariumFailed { gen } => {
+                        if gen != stellarium_gen {
+                            continue;
+                        }
+                        stellarium = None;
+                        stellarium_ready = false;
+                    }
+                }
+            }
             _ = poll.tick() => {
                 let Some(c) = client.as_ref() else { continue; };
                 let mut status = c.poll_status(camera_index).await;
@@ -1086,11 +1093,17 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<Command>, evt: Sender<Event>) {
                             }
                             last_preview = Some(frame.clone());
                             if let Some(ref dir) = auto_save_dir {
-                                if let Ok(path) =
-                                    save_frame_to_dir(&frame, dir, "session")
-                                {
-                                    let _ = evt.send(Event::PreviewSaved(path));
-                                }
+                                let frame_save = frame.clone();
+                                let dir = dir.clone();
+                                let evt_bg = evt.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(path) =
+                                        save_frame_to_dir_async(frame_save, dir, "session".into())
+                                            .await
+                                    {
+                                        let _ = evt_bg.send(Event::PreviewSaved(path));
+                                    }
+                                });
                             }
                             emit_preview(&evt, Ok(frame));
                             if measuring {
@@ -1281,6 +1294,204 @@ fn save_frame_to_dir(frame: &PreviewFrame, dir: &str, prefix: &str) -> Result<St
     let file = path.join(format!("{prefix}_{stamp}.jpg"));
     save_preview_jpeg(frame, &file).map_err(|e| e.to_string())?;
     Ok(file.display().to_string())
+}
+
+async fn save_frame_to_dir_async(
+    frame: PreviewFrame,
+    dir: String,
+    prefix: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || save_frame_to_dir(&frame, &dir, &prefix))
+        .await
+        .map_err(|e| format!("Sauvegarde interrompue : {e}"))?
+}
+
+struct ConnectOk {
+    ip: String,
+    port: u16,
+    telescope: String,
+    camera: String,
+    server: String,
+    client: AlpacaClient,
+    cameras: [CameraStatus; 2],
+    focusers: [FocuserStatus; 2],
+    status: TelescopeStatus,
+    interop_pem: Option<std::path::PathBuf>,
+    jsonrpc: Option<JsonRpcClient>,
+}
+
+/// Connexion Alpaca + JSON-RPC hors du dispatcher (ne bloque pas Connect/Stellarium).
+async fn connect_session(
+    ip: String,
+    port: u16,
+    interop_pem: Option<String>,
+    evt: &Sender<Event>,
+) -> Result<ConnectOk, ()> {
+    let c = match AlpacaClient::new(&ip, port) {
+        Ok(c) => c,
+        Err(err) => {
+            emit_connect_fail(evt, &err);
+            return Err(());
+        }
+    };
+    let (telescope, camera) = match c.connect_devices().await {
+        Ok(v) => v,
+        Err(err) => {
+            emit_connect_fail(evt, &err);
+            return Err(());
+        }
+    };
+    let server = c
+        .server_description()
+        .await
+        .ok()
+        .map(|d| {
+            format!("{} {}", d.server_name, d.manufacturer_version)
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{ip}:{port}"));
+    info!("Connecté à {server}");
+    if let Ok(st) = c.get_bool("telescope/0/connected").await {
+        let _ = st;
+    }
+    let cameras = c.connect_cameras().await;
+    let focusers = c.connect_focusers().await;
+    let mut status = c.poll_status(0).await;
+    status.telescope_name.clear();
+    let interop_pem_path = match interop_pem
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+    {
+        Some(p) => Some(p),
+        None => tokio::task::spawn_blocking(|| crate::jsonrpc::discover_interop_pem(None))
+            .await
+            .ok()
+            .flatten(),
+    };
+    let pem_str = interop_pem_path
+        .as_ref()
+        .map(|p| p.display().to_string());
+    let jsonrpc = open_jsonrpc(&ip, pem_str.as_deref(), evt).await;
+    Ok(ConnectOk {
+        ip,
+        port,
+        telescope,
+        camera,
+        server,
+        client: c,
+        cameras,
+        focusers,
+        status,
+        interop_pem: interop_pem_path,
+        jsonrpc,
+    })
+}
+
+/// Lancement / attente Stellarium Remote Control en tâche dédiée.
+async fn ensure_stellarium_session(
+    exe_path: String,
+    port: u16,
+    patch_config: bool,
+    evt: &Sender<Event>,
+) -> Result<StellariumClient, ()> {
+    let mut need_relaunch = false;
+    if patch_config {
+        let patch = tokio::task::spawn_blocking(stellarium::ensure_remote_control_autostart)
+            .await
+            .ok()
+            .flatten();
+        match patch {
+            Some(patch) if patch.changed => {
+                need_relaunch = true;
+                let _ = evt.send(Event::Info(format!(
+                    "Stellarium : plugin Remote Control activé dans {} — redémarrage requis.",
+                    patch.path.display()
+                )));
+            }
+            Some(patch) => {
+                let _ = evt.send(Event::Info(format!(
+                    "Stellarium : Remote Control déjà configuré ({})",
+                    patch.path.display()
+                )));
+            }
+            None => {
+                let _ = evt.send(Event::Info(
+                    "Stellarium : config.ini introuvable — activez Remote Control manuellement."
+                        .into(),
+                ));
+            }
+        }
+    }
+    let sc = match StellariumClient::new("127.0.0.1", port) {
+        Ok(sc) => sc,
+        Err(err) => {
+            let _ = evt.send(Event::Stellarium {
+                state: StellariumState::Offline,
+                detail: err.to_string(),
+            });
+            return Err(());
+        }
+    };
+    let already = !need_relaunch && sc.ping().await.is_ok();
+    if already {
+        return Ok(sc);
+    }
+    let exe = match tokio::task::spawn_blocking(move || stellarium::resolve_executable(&exe_path))
+        .await
+    {
+        Ok(Some(exe)) => exe,
+        _ => {
+            let _ = evt.send(Event::Stellarium {
+                state: StellariumState::Offline,
+                detail: "stellarium.exe introuvable — indiquez le chemin dans Réglages.".into(),
+            });
+            return Err(());
+        }
+    };
+    if need_relaunch || sc.ping().await.is_err() {
+        let _ = evt.send(Event::Info(
+            "Fermeture de Stellarium pour recharger le plugin…".into(),
+        ));
+        let _ = tokio::task::spawn_blocking(stellarium::terminate_stellarium_processes).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+    let _ = evt.send(Event::Info(format!(
+        "Lancement de Stellarium : {}",
+        exe.display()
+    )));
+    let exe_for_launch = exe.clone();
+    if let Err(err) = tokio::task::spawn_blocking(move || stellarium::launch(&exe_for_launch))
+        .await
+        .unwrap_or_else(|e| Err(StellariumError::Other(e.to_string())))
+    {
+        let _ = evt.send(Event::Stellarium {
+            state: StellariumState::Offline,
+            detail: err.to_string(),
+        });
+        return Err(());
+    }
+    let _ = evt.send(Event::StellariumSpawned);
+    let mut ok = false;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if sc.ping().await.is_ok() {
+            ok = true;
+            break;
+        }
+    }
+    if ok {
+        Ok(sc)
+    } else {
+        let _ = evt.send(Event::Stellarium {
+            state: StellariumState::Offline,
+            detail: "Remote Control ne répond pas sur :8090. Dans Stellarium : Plugins → Remote Control → charger au démarrage + Server autostart.".into(),
+        });
+        Err(())
+    }
 }
 
 fn emit_stellarium_fail(evt: &Sender<Event>, err: StellariumError) {
@@ -1663,13 +1874,11 @@ async fn start_live_view_session(
     Ok(())
 }
 
-async fn attach_jsonrpc(
+async fn open_jsonrpc(
     ip: &str,
     interop_pem: Option<&str>,
-    jsonrpc: &mut Option<JsonRpcClient>,
     evt: &Sender<Event>,
-) {
-    *jsonrpc = None;
+) -> Option<JsonRpcClient> {
     let pem = interop_pem
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1710,7 +1919,7 @@ async fn attach_jsonrpc(
             let _ = evt.send(Event::Info(
                 "Canal JSON-RPC (4700) authentifié — antibuée, Dual-Band, viseur.".into(),
             ));
-            *jsonrpc = Some(rpc);
+            Some(rpc)
         }
         Err(err) => {
             let detail = err.to_string();
@@ -1722,6 +1931,7 @@ async fn attach_jsonrpc(
             let _ = evt.send(Event::Info(format!(
                 "Alpaca OK, mais JSON-RPC indisponible : {detail}"
             )));
+            None
         }
     }
 }
@@ -1763,16 +1973,16 @@ async fn run_live_view_loop(
         )
         .await
         {
-            Ok(rpc) => match rpc.start_view("star").await {
-                Ok(()) => Some(rpc),
-                Err(err) => {
-                    let _ = evt.send(Event::JsonRpcError(format!(
-                        "Viseur grand-angle (:{WIDE_CONTROL_PORT}) : {err}"
+            Ok(rpc) => {
+                // Sur 4702, start_view peut ne pas répondre : on tente puis on
+                // ouvre quand même le flux 4804.
+                if let Err(err) = rpc.start_view_best_effort("star").await {
+                    let _ = evt.send(Event::Info(format!(
+                        "Viseur grand-angle : start_view ignoré ({err}) — essai flux 4804."
                     )));
-                    let _ = evt.send(Event::LiveView { active: false });
-                    return;
                 }
-            },
+                Some(rpc)
+            }
             Err(err) => {
                 let _ = evt.send(Event::JsonRpcError(format!(
                     "Grand-angle JSON-RPC :{WIDE_CONTROL_PORT} injoignable : {err}"
@@ -1844,29 +2054,34 @@ async fn run_live_view_loop(
             }
             result = client.next_image_frame() => {
                 match result {
-                    Ok(raw) => match frame_to_preview(&raw) {
-                        Ok(frame) => {
-                            if !got_frame {
-                                got_frame = true;
-                                info!(
-                                    "viseur {optic} : première trame {}×{} type={}",
-                                    raw.width, raw.height, raw.img_type
-                                );
-                                let _ = evt.send(Event::Info(format!(
-                                    "Viseur {optic} : image {}×{}.",
-                                    frame.width, frame.height
-                                )));
+                    Ok(raw) => {
+                        let w = raw.width;
+                        let h = raw.height;
+                        let img_type = raw.img_type;
+                        match tokio::task::spawn_blocking(move || frame_to_preview(&raw)).await {
+                            Ok(Ok(frame)) => {
+                                if !got_frame {
+                                    got_frame = true;
+                                    info!(
+                                        "viseur {optic} : première trame {}×{} type={}",
+                                        w, h, img_type
+                                    );
+                                    let _ = evt.send(Event::Info(format!(
+                                        "Viseur {optic} : image {}×{}.",
+                                        frame.width, frame.height
+                                    )));
+                                }
+                                let _ = evt.send(Event::Preview(frame));
                             }
-                            let _ = evt.send(Event::Preview(frame));
+                            Ok(Err(ImagingError::Skip(_))) => {}
+                            Ok(Err(err)) => {
+                                warn!("trame viseur type={img_type} {w}×{h} : {err}");
+                            }
+                            Err(err) => {
+                                warn!("décodage viseur annulé : {err}");
+                            }
                         }
-                        Err(ImagingError::Skip(_)) => {}
-                        Err(err) => {
-                            warn!(
-                                "trame viseur type={} {}×{} : {err}",
-                                raw.img_type, raw.width, raw.height
-                            );
-                        }
-                    },
+                    }
                     Err(ImagingError::Disconnected) => break,
                     Err(err) => {
                         let _ = evt.send(Event::JsonRpcError(err.to_string()));

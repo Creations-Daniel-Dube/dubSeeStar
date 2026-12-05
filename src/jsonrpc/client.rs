@@ -22,6 +22,7 @@ pub const CONTROL_PORT: u16 = 4700;
 pub const WIDE_CONTROL_PORT: u16 = 4702;
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
+const CRYPTO_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Error)]
@@ -61,11 +62,14 @@ struct Shared {
     use_verify: AtomicBool,
     /// Session AES-GCM `rpc1` (firmware ≥ 10.03) — None = plaintext.
     crypto: Mutex<Option<RpcSession>>,
+    /// Empêche le keepalive pendant le handshake.
+    ready: AtomicBool,
 }
 
-/// Connexion persistante au port 4700 (commandes + événements).
+/// Connexion persistante au port de contrôle (commandes + événements).
 pub struct JsonRpcClient {
     shared: Arc<Shared>,
+    control_port: u16,
     _reader: JoinHandle<()>,
     _keepalive: JoinHandle<()>,
 }
@@ -96,6 +100,7 @@ impl JsonRpcClient {
         } else {
             opts.control_port
         };
+        let wide = port == WIDE_CONTROL_PORT;
         let addr = format!("{ip}:{port}");
         let stream = TcpStream::connect(&addr)
             .await
@@ -111,34 +116,43 @@ impl JsonRpcClient {
             closed: AtomicBool::new(false),
             use_verify: AtomicBool::new(false),
             crypto: Mutex::new(None),
+            ready: AtomicBool::new(false),
         });
         let reader = spawn_reader(read, Arc::clone(&shared));
         let client = Self {
             shared: Arc::clone(&shared),
+            control_port: port,
             _reader: reader,
             _keepalive: spawn_keepalive(Arc::clone(&shared)),
         };
 
-        client.negotiate_auth(opts.interop_pem.as_deref()).await?;
+        client.negotiate_auth(opts.interop_pem.as_deref(), wide).await?;
 
-        // Claim master + identité (chiffrés si session rpc1 active).
-        // Sur 4702 (grand-angle) on évite master_cli : c’est un second imageur.
-        let host = hostname_fallback();
-        if port == CONTROL_PORT {
+        if !wide {
+            // Claim master + identité (télé uniquement).
+            let host = hostname_fallback();
             let _ = client
                 .call("set_setting", Some(json!({ "master_cli": true })))
                 .await;
+            let _ = client
+                .call("set_setting", Some(json!({ "cli_name": host })))
+                .await;
         }
-        let _ = client
-            .call("set_setting", Some(json!({ "cli_name": host })))
-            .await;
 
+        client.shared.ready.store(true, Ordering::SeqCst);
         info!("JSON-RPC session prête sur {addr}");
         Ok(client)
     }
 
-    async fn negotiate_auth(&self, configured_pem: Option<&std::path::Path>) -> Result<(), JsonRpcError> {
-        // 1) Challenge — répond même sans auth.
+    pub fn control_port(&self) -> u16 {
+        self.control_port
+    }
+
+    async fn negotiate_auth(
+        &self,
+        configured_pem: Option<&std::path::Path>,
+        wide: bool,
+    ) -> Result<(), JsonRpcError> {
         let challenge_resp = match self.call_raw("get_verify_str", None, false).await {
             Ok(v) => v,
             Err(JsonRpcError::Device { code: 103, .. }) => {
@@ -146,7 +160,6 @@ impl JsonRpcClient {
                 return Ok(());
             }
             Err(JsonRpcError::Timeout(_)) => {
-                // Certains firmwares muets sans auth : tente quand même le marqueur.
                 warn!("get_verify_str sans réponse — essai marqueur verify");
                 return self.try_marker_mode().await;
             }
@@ -191,7 +204,6 @@ impl JsonRpcClient {
             return Err(JsonRpcError::AuthFailed(format!("{verify}")));
         }
 
-        // Firmware ≥ 10.03 : activer rpc1 AVANT toute autre commande.
         if rpc1::wants_message_crypto(&verify) {
             let envelope = verify.get("key_envelope").ok_or_else(|| {
                 JsonRpcError::AuthFailed("key_envelope manquant malgré msg_fmt=rpc1".into())
@@ -200,12 +212,34 @@ impl JsonRpcClient {
                 .map_err(|e| JsonRpcError::AuthFailed(e.to_string()))?;
             *self.shared.crypto.lock().await = Some(session);
             info!("JSON-RPC chiffrement rpc1 activé");
+
+            // Sonde immédiate : sur 4702 certains FW annoncent rpc1 mais
+            // n’y répondent jamais — on repasse alors en clair.
+            match self
+                .call_raw_timeout("test_connection", None, false, CRYPTO_PROBE_TIMEOUT)
+                .await
+            {
+                Ok(_) => info!("JSON-RPC rpc1 validé (test_connection)"),
+                Err(err) => {
+                    warn!("rpc1 ne répond pas après enveloppe ({err}) — repli en clair");
+                    *self.shared.crypto.lock().await = None;
+                    // Best-effort : une sonde en clair pour confirmer le canal.
+                    match self
+                        .call_raw_timeout("test_connection", None, false, CRYPTO_PROBE_TIMEOUT)
+                        .await
+                    {
+                        Ok(_) => info!("JSON-RPC canal clair OK après repli"),
+                        Err(e2) => warn!("Sonde claire aussi en échec : {e2}"),
+                    }
+                }
+            }
         } else if verify.get("key_envelope").is_some() {
             info!("Enveloppe reçue sans msg_fmt=rpc1 — reste en clair (FW ~9.75)");
         }
 
-        // Confirmation optionnelle (déjà chiffrée si rpc1).
-        let _ = self.call_raw("pi_is_verified", None, false).await;
+        if !wide {
+            let _ = self.call_raw("pi_is_verified", None, false).await;
+        }
         self.shared.use_verify.store(false, Ordering::SeqCst);
         info!("JSON-RPC authentifié (RSA interop)");
         Ok(())
@@ -233,11 +267,40 @@ impl JsonRpcClient {
         self.call_raw(method, params, use_verify).await
     }
 
+    /// Comme [`call`], mais ignore le timeout (utile pour `iscope_start_view` wide).
+    pub async fn call_best_effort(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Option<Value>, JsonRpcError> {
+        let use_verify = self.shared.use_verify.load(Ordering::SeqCst);
+        match self
+            .call_raw_timeout(method, params, use_verify, timeout)
+            .await
+        {
+            Ok(v) => Ok(Some(v)),
+            Err(JsonRpcError::Timeout(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn call_raw(
         &self,
         method: &str,
         params: Option<Value>,
         inject_verify: bool,
+    ) -> Result<Value, JsonRpcError> {
+        self.call_raw_timeout(method, params, inject_verify, RESPONSE_TIMEOUT)
+            .await
+    }
+
+    async fn call_raw_timeout(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        inject_verify: bool,
+        timeout: Duration,
     ) -> Result<Value, JsonRpcError> {
         if self.shared.closed.load(Ordering::SeqCst) {
             return Err(JsonRpcError::Disconnected);
@@ -278,7 +341,7 @@ impl JsonRpcClient {
             }
         }
         debug!("jsonrpc → {method} id={id}");
-        match tokio::time::timeout(RESPONSE_TIMEOUT, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(value)) => parse_response(method, value),
             Ok(Err(_)) => Err(JsonRpcError::Disconnected),
             Err(_) => {
@@ -289,7 +352,6 @@ impl JsonRpcClient {
     }
 
     pub async fn ping(&self) -> Result<Value, JsonRpcError> {
-        // Après auth, get_device_state répond ; sinon get_verify_str.
         match self.call("get_device_state", None).await {
             Ok(v) => Ok(v),
             Err(_) => self.call_raw("get_verify_str", None, false).await,
@@ -406,13 +468,19 @@ fn pop_message(buf: &mut Vec<u8>) -> Option<String> {
 }
 
 async fn dispatch_message(shared: &Shared, line: &str) {
-    let json_line = if line.starts_with("rpc1:") {
+    let trimmed = line.trim();
+    let json_line = if trimmed.starts_with("rpc1:") {
         let crypto = shared.crypto.lock().await;
         let Some(session) = crypto.as_ref() else {
             warn!("jsonrpc rpc1 reçu sans session crypto");
             return;
         };
-        match session.decrypt(line) {
+        // Normalise `rpc1: <b64>` → `rpc1:<b64>`.
+        let normalized = match trimmed.strip_prefix("rpc1:") {
+            Some(rest) => format!("rpc1:{}", rest.trim_start()),
+            None => trimmed.to_string(),
+        };
+        match session.decrypt(&normalized) {
             Ok(j) => j,
             Err(e) => {
                 warn!("jsonrpc déchiffrement rpc1 : {e}");
@@ -420,7 +488,7 @@ async fn dispatch_message(shared: &Shared, line: &str) {
             }
         }
     } else {
-        line.to_string()
+        trimmed.to_string()
     };
 
     let Ok(value) = serde_json::from_str::<Value>(&json_line) else {
@@ -440,6 +508,16 @@ async fn dispatch_message(shared: &Shared, line: &str) {
 
 fn spawn_keepalive(shared: Arc<Shared>) -> JoinHandle<()> {
     tokio::spawn(async move {
+        // Attendre que le handshake soit terminé avant le premier ping.
+        for _ in 0..50 {
+            if shared.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            if shared.ready.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         tokio::time::sleep(KEEPALIVE_EVERY).await;
         let mut tick = tokio::time::interval(KEEPALIVE_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -448,14 +526,19 @@ fn spawn_keepalive(shared: Arc<Shared>) -> JoinHandle<()> {
             if shared.closed.load(Ordering::SeqCst) {
                 break;
             }
+            if !shared.ready.load(Ordering::SeqCst) {
+                continue;
+            }
             let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
             let use_verify = shared.use_verify.load(Ordering::SeqCst);
+            // `test_connection` est accepté sur 4700 et 4702 ; `scope_get_equ_coord`
+            // n’existe pas sur l’imageur grand-angle.
             let plaintext = if use_verify {
                 format!(
-                    "{{\"id\":{id},\"method\":\"scope_get_equ_coord\",\"params\":{{\"verify\":true}}}}"
+                    "{{\"id\":{id},\"method\":\"test_connection\",\"params\":{{\"verify\":true}}}}"
                 )
             } else {
-                format!("{{\"id\":{id},\"method\":\"scope_get_equ_coord\"}}")
+                format!("{{\"id\":{id},\"method\":\"test_connection\"}}")
             };
             let line = {
                 let mut crypto = shared.crypto.lock().await;

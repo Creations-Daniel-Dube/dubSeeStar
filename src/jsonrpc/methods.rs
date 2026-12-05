@@ -89,11 +89,31 @@ impl JsonRpcClient {
         })
     }
 
-    /// Démarre une vue firmware (nécessaire avant le flux 4800).
+    /// Démarre une vue firmware (nécessaire avant le flux image).
     pub async fn start_view(&self, mode: &str) -> Result<(), JsonRpcError> {
         self.call("iscope_start_view", Some(json!({ "mode": mode })))
             .await?;
         Ok(())
+    }
+
+    /// Comme [`start_view`], mais un timeout n’est pas fatal (imageur wide 4702).
+    pub async fn start_view_best_effort(&self, mode: &str) -> Result<(), JsonRpcError> {
+        match self
+            .call_best_effort(
+                "iscope_start_view",
+                Some(json!({ "mode": mode })),
+                std::time::Duration::from_secs(8),
+            )
+            .await?
+        {
+            Some(_) => Ok(()),
+            None => {
+                tracing::warn!(
+                    "iscope_start_view sans réponse — poursuite du flux image"
+                );
+                Ok(())
+            }
+        }
     }
 
     pub async fn stop_view(&self) -> Result<(), JsonRpcError> {

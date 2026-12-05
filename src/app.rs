@@ -259,7 +259,29 @@ impl SeeStarApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
+        // Coalesce les Preview : une seule upload texture, en respectant l’ordre
+        // (ex. Disconnected après une Preview ne doit pas réafficher l’image).
+        let mut pending_preview = None;
         while let Ok(ev) = self.evt.try_recv() {
+            match ev {
+                Event::Preview(frame) => {
+                    pending_preview = Some(frame);
+                    continue;
+                }
+                other => {
+                    if let Some(frame) = pending_preview.take() {
+                        self.apply_preview_frame(ctx, frame);
+                    }
+                    self.handle_event(ctx, other);
+                }
+            }
+        }
+        if let Some(frame) = pending_preview {
+            self.apply_preview_frame(ctx, frame);
+        }
+    }
+
+    fn handle_event(&mut self, _ctx: &egui::Context, ev: Event) {
             match ev {
                 Event::ScanStarted => {
                     self.banner = Banner::Scanning;
@@ -350,35 +372,7 @@ impl SeeStarApp {
                     }
                     self.refresh_banner();
                 }
-                Event::Preview(frame) => {
-                    self.preview_loading = false;
-                    self.preview_size = Some((frame.width, frame.height));
-                    let img = ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.rgba,
-                    );
-                    self.preview =
-                        Some(ctx.load_texture("seestar-preview", img, TextureOptions::LINEAR));
-                    self.preview_caption = match frame.source {
-                        crate::alpaca::PreviewSource::Jpeg => {
-                            format!("JPEG {}×{}", frame.width, frame.height)
-                        }
-                        crate::alpaca::PreviewSource::ImageBytes => {
-                            format!("ImageBytes Alpaca {}×{}", frame.width, frame.height)
-                        }
-                        crate::alpaca::PreviewSource::Live => {
-                            format!("Viseur {}×{}", frame.width, frame.height)
-                        }
-                    };
-                    if !self.landscape_video
-                        && !self.landscape_video_arm
-                        && !self.session_active
-                        && !self.session_arm
-                        && !self.live_view_active
-                    {
-                        self.log("Aperçu mis à jour.", false);
-                    }
-                }
+                Event::Preview(_) => {}
                 Event::PreviewUnavailable(msg) => {
                     self.preview_loading = false;
                     self.preview_caption = msg.clone();
@@ -538,6 +532,34 @@ impl SeeStarApp {
                     }
                 }
             }
+    }
+
+    fn apply_preview_frame(&mut self, ctx: &egui::Context, frame: crate::alpaca::PreviewFrame) {
+        self.preview_loading = false;
+        self.preview_size = Some((frame.width, frame.height));
+        let img = ColorImage::from_rgba_unmultiplied(
+            [frame.width as usize, frame.height as usize],
+            &frame.rgba,
+        );
+        self.preview = Some(ctx.load_texture("seestar-preview", img, TextureOptions::LINEAR));
+        self.preview_caption = match frame.source {
+            crate::alpaca::PreviewSource::Jpeg => {
+                format!("JPEG {}×{}", frame.width, frame.height)
+            }
+            crate::alpaca::PreviewSource::ImageBytes => {
+                format!("ImageBytes Alpaca {}×{}", frame.width, frame.height)
+            }
+            crate::alpaca::PreviewSource::Live => {
+                format!("Viseur {}×{}", frame.width, frame.height)
+            }
+        };
+        if !self.landscape_video
+            && !self.landscape_video_arm
+            && !self.session_active
+            && !self.session_arm
+            && !self.live_view_active
+        {
+            self.log("Aperçu mis à jour.", false);
         }
     }
 

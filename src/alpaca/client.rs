@@ -433,7 +433,11 @@ impl AlpacaClient {
         }
         let bytes = resp.bytes().await.map_err(map_reqwest)?;
         let bayer = self.cached_bayer(cam).await;
-        decode_preview(&bytes, ct.as_deref(), bayer)
+        let ct_owned = ct.clone();
+        let owned = bytes.to_vec();
+        tokio::task::spawn_blocking(move || decode_preview(&owned, ct_owned.as_deref(), bayer))
+            .await
+            .map_err(|e| AlpacaError::Other(format!("Décodage aperçu interrompu : {e}")))?
     }
 
     async fn cached_bayer(&self, cam: u8) -> Option<BayerPhase> {
