@@ -118,12 +118,12 @@ pub const NAV_SCREENS: &str = "Écrans";
 pub const NOT_VIA_ALPACA: &str =
     "Non disponible via Alpaca (commande réservée à l’application officielle / JSON-RPC).";
 pub const JSONRPC_REQUIRED: &str =
-    "Nécessite JSON-RPC authentifié (clé seestar.pem + port 4700). Voir Réglages.";
+    "Nécessite JSON-RPC authentifié (port 4700). Reconnectez si besoin.";
 pub const JSONRPC_OK: &str = "JSON-RPC prêt";
 pub const JSONRPC_DOWN: &str = "JSON-RPC indisponible";
 pub const INTEROP_PEM: &str = "Clé interop JSON-RPC";
 pub const INTEROP_PEM_HINT: &str =
-    "Firmware ≥ 7.18 : fichier seestar.pem (RSA). Auto : %USERPROFILE%\\.seestarpy\\seestar.pem ou SEESTAR_KEY_PATH.";
+    "Optionnel : une clé est déjà embarquée. Laissez vide, ou pointez un .pem perso / SEESTAR_KEY_PATH.";
 pub const INTEROP_PEM_BROWSE: &str = "Choisir le .pem";
 pub const SAVE_SETTINGS: &str = "Enregistrer";
 

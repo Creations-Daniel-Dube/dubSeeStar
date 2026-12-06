@@ -33,7 +33,7 @@ pub struct Config {
     /// Fermer Stellarium à la sortie de dubSeeStar (si on l’a lancé).
     #[serde(default = "default_true")]
     pub stellarium_close_on_exit: bool,
-    /// Chemin vers la clé RSA d’interop JSON-RPC (seestar.pem). Vide = auto-découverte.
+    /// Chemin vers une clé RSA d’interop personnalisée. Vide = clé embarquée / auto.
     #[serde(default)]
     pub interop_pem: String,
 }
