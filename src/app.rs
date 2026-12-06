@@ -122,7 +122,7 @@ pub struct SeeStarApp {
     stellarium_port_s: String,
     click_feedback: Option<(f32, f32, Instant)>,
     resume_live_after_jog: bool,
-    /// true si dubSeeStar a lancé Stellarium dans cette session.
+    /// true si dubseestar a lancé Stellarium dans cette session.
     stellarium_spawned_by_us: bool,
     jsonrpc_ok: bool,
     jsonrpc_detail: String,

@@ -59,14 +59,14 @@ fn main() -> eframe::Result<()> {
 }
 
 fn load_icon() -> egui::IconData {
-    eframe::icon_data::from_png_bytes(include_bytes!("../images/dubSeeStar.png"))
+    eframe::icon_data::from_png_bytes(include_bytes!("../images/dubseestar.png"))
         .expect("icône PNG de l'application")
 }
 
 /// Sonde TCP 4700 sans fenêtre — valide le JSON-RPC sur le S30 Pro.
 fn jsonrpc_ping(ip: Option<String>) -> eframe::Result<()> {
     let Some(ip) = ip.filter(|s| !s.trim().is_empty()) else {
-        eprintln!("Usage : dub-seestar --jsonrpc-ping <IP>");
+        eprintln!("Usage : dubseestar --jsonrpc-ping <IP>");
         std::process::exit(2);
     };
     let rt = tokio::runtime::Builder::new_multi_thread()

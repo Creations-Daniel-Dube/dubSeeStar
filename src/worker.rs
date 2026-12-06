@@ -120,7 +120,7 @@ pub enum Event {
         state: StellariumState,
         detail: String,
     },
-    /// Stellarium a été démarré (ou redémarré) par dubSeeStar.
+    /// Stellarium a été démarré (ou redémarré) par dubseestar.
     StellariumSpawned,
     StellariumObject(Option<SkyObject>),
     JsonRpcReady { ok: bool, detail: String },

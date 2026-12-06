@@ -1,7 +1,7 @@
 //! Textes de l’interface — français réel, pas d’étiquettes techniques brutes.
 
-pub const WINDOW_TITLE: &str = "dubSeeStar — SeeStar";
-pub const APP_HEADING: &str = "dubSeeStar";
+pub const WINDOW_TITLE: &str = "dubseestar — SeeStar";
+pub const APP_HEADING: &str = "dubseestar";
 pub const APP_SUBTITLE: &str = "Pilotage Alpaca du SeeStar S30 Pro";
 
 pub const SECTION_CONNECTION: &str = "Connexion";
@@ -158,7 +158,7 @@ pub const STELLARIUM_PATH: &str = "Exécutable Stellarium";
 pub const STELLARIUM_PORT: &str = "Port Remote Control";
 pub const STELLARIUM_AUTOSTART: &str = "Lancer Stellarium au démarrage";
 pub const STELLARIUM_CLOSE_ON_EXIT: &str =
-    "Fermer Stellarium à la sortie de dubSeeStar";
+    "Fermer Stellarium à la sortie de dubseestar";
 pub const STELLARIUM_ENSURE: &str = "Lancer / rejoindre Stellarium";
 pub const STELLARIUM_OFFLINE: &str = "Stellarium hors ligne";
 pub const STELLARIUM_READY: &str = "Stellarium prêt";

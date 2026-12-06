@@ -401,7 +401,7 @@ fn extract_id(value: &Value) -> Option<u64> {
 fn hostname_fallback() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "dubSeeStar".into())
+        .unwrap_or_else(|_| "dubseestar".into())
 }
 
 fn spawn_reader(mut read: OwnedReadHalf, shared: Arc<Shared>) -> JoinHandle<()> {

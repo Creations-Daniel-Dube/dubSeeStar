@@ -18,7 +18,7 @@ use tracing::{info, warn};
 
 use super::client::JsonRpcError;
 
-/// Clé RSA d’interop fournie avec dubSeeStar (firmware SeeStar ≥ 7.18).
+/// Clé RSA d’interop fournie avec dubseestar (firmware SeeStar ≥ 7.18).
 pub const BUNDLED_INTEROP_PEM: &str = include_str!("../../assets/seestar.pem");
 
 /// Charge et signe avec une clé RSA privée PEM (PKCS#1 ou PKCS#8).
@@ -90,7 +90,7 @@ pub fn discover_interop_pem(configured: Option<&str>) -> Option<PathBuf> {
     if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
         candidates.push(home.join(".seestarpy").join("seestar.pem"));
     }
-    if let Some(dirs) = directories::ProjectDirs::from("ca", "offroy", "dubSeeStar") {
+    if let Some(dirs) = directories::ProjectDirs::from("ca", "offroy", "dubseestar") {
         candidates.push(dirs.config_dir().join("seestar.pem"));
     }
     if let Ok(exe) = std::env::current_exe() {

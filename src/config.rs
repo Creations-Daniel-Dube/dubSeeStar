@@ -27,10 +27,10 @@ pub struct Config {
     pub stellarium_path: String,
     #[serde(default = "default_stellarium_port")]
     pub stellarium_port: u16,
-    /// Lancer / joindre Stellarium au démarrage de dubSeeStar.
+    /// Lancer / joindre Stellarium au démarrage de dubseestar.
     #[serde(default = "default_true")]
     pub stellarium_autostart: bool,
-    /// Fermer Stellarium à la sortie de dubSeeStar (si on l’a lancé).
+    /// Fermer Stellarium à la sortie de dubseestar (si on l’a lancé).
     #[serde(default = "default_true")]
     pub stellarium_close_on_exit: bool,
     /// Chemin vers une clé RSA d’interop personnalisée. Vide = clé embarquée / auto.
@@ -143,7 +143,7 @@ pub fn format_exposure(seconds: f64) -> String {
 
 impl Config {
     fn path() -> Option<PathBuf> {
-        let dirs = directories::ProjectDirs::from("ca", "offroy", "dubSeeStar")?;
+        let dirs = directories::ProjectDirs::from("ca", "offroy", "dubseestar")?;
         Some(dirs.config_dir().join("config.json"))
     }
 

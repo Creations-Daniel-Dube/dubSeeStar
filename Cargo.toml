@@ -1,5 +1,5 @@
 [package]
-name = "dub-seestar"
+name = "dubseestar"
 version = "0.7.20261205"
 edition = "2021"
 rust-version = "1.80"
