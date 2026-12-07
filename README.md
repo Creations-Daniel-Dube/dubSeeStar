@@ -1,18 +1,18 @@
-# dubSeeStar
+# dubseestar
 
 Client bureau **Rust** pour piloter un **ZWO SeeStar S30 Pro**.
 
 - **ASCOM Alpaca** (port **32323**) : monture, caméras, focusers, poses, aperçu
 - **JSON-RPC** (port **4700**) + flux image (**4800**) : antibuée, filtre Dual-Band, viseur temps réel
 
-Windows en premier, même code compilable sous Ubuntu. Pas de CUDA, pas de dépendance GPL : client JSON-RPC maison. Sur firmware **≥ 7.18**, le port 4700 exige une **clé RSA d’interop** (`seestar.pem`) fournie par vous — dubSeeStar ne la bundle pas.
+Windows en premier, même code compilable sous Ubuntu. Pas de CUDA, pas de dépendance GPL : client JSON-RPC maison. Sur firmware **≥ 7.18**, le port 4700 exige une **clé RSA d’interop** : elle est **embarquée** dans dubseestar (`assets/seestar.pem`) — aucune démarche utilisateur.
 
 ## Lancer l’application
 
 Prérequis : [Rust](https://rustup.rs/) (édition 2021, rustc ≥ 1.80).
 
 ```bat
-cd /d M:\0-CRDD\Rust\dubSeeStar
+cd /d M:\0-CRDD\Rust\dubseestar
 cargo run
 ```
 
@@ -28,7 +28,7 @@ Au démarrage l’interface est **vide** (pas de sonde réseau automatique). Sai
 
 ```bash
 sudo apt install build-essential pkg-config libgtk-3-dev libxcb-shape0-dev libxcb-xfixes0-dev
-cd /chemin/vers/dubSeeStar
+cd /chemin/vers/dubseestar
 cargo run
 ```
 
@@ -40,23 +40,22 @@ cargo run
 2. Ouvrez l’**application officielle SeeStar** (tablette / téléphone).
 3. Allez dans **Moi → Gestion de l’appareil → Fonctions d’assistance → Alpaca** et **activez Alpaca**.
 4. **Quittez complètement l’app officielle** — elle monopolise souvent le port **4700** (une seule session « maître »).
-5. Dans dubSeeStar : **Rechercher sur le réseau**, ou saisissez l’IP puis **Connecter**.
+5. Dans dubseestar : **Rechercher sur le réseau**, ou saisissez l’IP puis **Connecter**.
 
-Le serveur Alpaca écoute le port **32323**. Après connexion Alpaca, dubSeeStar ouvre aussi le **JSON-RPC :4700** (handshake `get_verify_str` → signature PEM → `verify_client`) pour antibuée / Dual-Band / viseur.
+Le serveur Alpaca écoute le port **32323**. Après connexion Alpaca, dubseestar ouvre aussi le **JSON-RPC :4700** (handshake `get_verify_str` → signature PEM → `verify_client`) pour antibuée / Dual-Band / viseur.
 
-### Clé interop (`seestar.pem`) — obligatoire sur firmware récent
+### Clé interop (`seestar.pem`) — fournie avec l’appli
 
-Sans cette clé, le TCP 4700 s’ouvre, des événements `PiStatus` arrivent, mais **aucune commande** (même `get_device_state`) n’est acquittée. Fermer l’app tablette ne suffit pas.
+Sur firmware récent, le TCP 4700 exige une signature RSA. dubseestar embarque `assets/seestar.pem` dans le binaire : **Connecter** suffit, pas besoin d’aller chercher un fichier.
 
-1. Obtenez un fichier `seestar.pem` (clé privée RSA d’interop — même approche que seestar_alp / seestarpy ; extraction depuis l’APK officielle que vous possédez, ou copie depuis une install seestar_alp déjà configurée).
-2. Placez-le dans l’un de ces emplacements :
-   - `%USERPROFILE%\.seestarpy\seestar.pem`
-   - `%APPDATA%\offroy\dubSeeStar\seestar.pem`
-   - ou indiquez le chemin dans **Réglages → Clé interop JSON-RPC**
-   - ou variable d’environnement `SEESTAR_KEY_PATH`
-3. Reconnectez dans dubSeeStar — le journal doit afficher **JSON-RPC authentifié**.
+Surcharge optionnelle (tests / clé perso) :
+- **Réglages → Clé interop JSON-RPC**
+- `%USERPROFILE%\.seestarpy\seestar.pem`
+- `%APPDATA%\offroy\dubseestar\seestar.pem`
+- variable `SEESTAR_KEY_PATH`
+- `seestar.pem` à côté de l’exécutable
 
-Diagnostic : `cargo run --release -- --jsonrpc-ping 192.168.x.x`
+Le journal doit afficher **JSON-RPC authentifié**. Diagnostic : `cargo run --release -- --jsonrpc-ping 192.168.x.x`
 
 La découverte UDP (**32227**) est souvent silencieuse sur S30 Pro : **Rechercher sur le réseau** envoie aussi une sonde `10.0.0.1:32323` et un balayage HTTP des /24 IPv4 de ce PC (`/management/v1/configureddevices`). L’IP manuelle reste disponible.
 
@@ -87,11 +86,11 @@ Hors périmètre pour l’instant : mosaïque, filé d’étoiles, RTSP 4554/455
 
 ### Stellarium
 
-1. Installez Stellarium et activez le plugin **Remote Control** (Auto-start recommandé — dubSeeStar peut aussi le forcer dans `config.ini`).
-2. Au démarrage, dubSeeStar tente de lancer Stellarium et de joindre `http://127.0.0.1:8090`.
+1. Installez Stellarium et activez le plugin **Remote Control** (Auto-start recommandé — dubseestar peut aussi le forcer dans `config.ini`).
+2. Au démarrage, dubseestar tente de lancer Stellarium et de joindre `http://127.0.0.1:8090`.
 3. Sélectionnez un objet dans Stellarium, puis **Pointer l’objet Stellarium** dans Ciel profond / Planétaire.
 
-La dernière IP / port / coordonnées sont mémorisés dans le dossier de config utilisateur (`%APPDATA%\offroy\dubSeeStar` sous Windows).
+La dernière IP / port / coordonnées sont mémorisés dans le dossier de config utilisateur (`%APPDATA%\offroy\dubseestar` sous Windows).
 
 ## États de l’interface
 

@@ -2,7 +2,7 @@
 //!
 //! Protocole documenté publiquement (seestarpy / seestar_alp / seestar-spec).
 //! Pas de dépendance GPL ; méthodes inspirées des specs, code maison.
-//! Auth RSA (≥ 7.18) via clé PEM fournie par l’utilisateur (pas bundlée).
+//! Auth RSA (≥ 7.18) via clé PEM embarquée (`assets/seestar.pem`), surchargeable.
 
 mod auth;
 mod client;

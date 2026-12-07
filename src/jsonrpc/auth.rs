@@ -1,7 +1,8 @@
 //! Handshake RSA firmware ≥ 7.18 : `get_verify_str` → signer → `verify_client`.
 //!
-//! La clé PEM n’est **pas** fournie avec dubSeeStar : l’utilisateur la place
-//! lui-même (interop avec le matériel qu’il possède). Voir README.
+//! La clé d’interop est **embarquée** (`assets/seestar.pem`) pour que le JSON-RPC
+//! fonctionne sans démarche utilisateur. Un chemin personnalisé (Réglages /
+//! `SEESTAR_KEY_PATH`) reste prioritaire s’il est fourni.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,9 +14,12 @@ use rsa::pkcs8::DecodePrivateKey;
 use rsa::signature::{SignatureEncoding, Signer};
 use rsa::RsaPrivateKey;
 use sha1::Sha1;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::client::JsonRpcError;
+
+/// Clé RSA d’interop fournie avec dubseestar (firmware SeeStar ≥ 7.18).
+pub const BUNDLED_INTEROP_PEM: &str = include_str!("../../assets/seestar.pem");
 
 /// Charge et signe avec une clé RSA privée PEM (PKCS#1 ou PKCS#8).
 /// Conserve aussi la clé pour déballer l’enveloppe `rpc1` (OAEP).
@@ -69,7 +73,7 @@ impl InteropKey {
     }
 }
 
-/// Chemins candidats pour `seestar.pem` (sans extraction APK automatique).
+/// Fichier externe s’il existe ; sinon `None` (utiliser la clé embarquée).
 pub fn discover_interop_pem(configured: Option<&str>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(p) = configured.map(str::trim).filter(|s| !s.is_empty()) {
@@ -82,11 +86,35 @@ pub fn discover_interop_pem(configured: Option<&str>) -> Option<PathBuf> {
         }
     }
     candidates.push(PathBuf::from("seestar.pem"));
+    candidates.push(PathBuf::from("assets/seestar.pem"));
     if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
         candidates.push(home.join(".seestarpy").join("seestar.pem"));
     }
-    if let Some(dirs) = directories::ProjectDirs::from("ca", "offroy", "dubSeeStar") {
+    if let Some(dirs) = directories::ProjectDirs::from("ca", "offroy", "dubseestar") {
         candidates.push(dirs.config_dir().join("seestar.pem"));
     }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("seestar.pem"));
+            candidates.push(dir.join("assets").join("seestar.pem"));
+        }
+    }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Clé fichier utilisateur si présente, sinon clé embarquée dans le binaire.
+pub fn load_interop_key(configured: Option<&str>) -> Result<InteropKey, JsonRpcError> {
+    if let Some(path) = discover_interop_pem(configured) {
+        match InteropKey::from_file(&path) {
+            Ok(key) => return Ok(key),
+            Err(err) => {
+                warn!(
+                    "Clé {} illisible ({err}) — repli sur la clé embarquée.",
+                    path.display()
+                );
+            }
+        }
+    }
+    info!("Clé interop embarquée (assets/seestar.pem)");
+    InteropKey::from_pem(BUNDLED_INTEROP_PEM)
 }

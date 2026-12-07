@@ -1,6 +1,6 @@
 [package]
-name = "dub-seestar"
-version = "0.7.20261205"
+name = "dubseestar"
+version = "0.7.20261206"
 edition = "2021"
 rust-version = "1.80"
 description = "Client bureau SeeStar S30 Pro : Alpaca + JSON-RPC (antibuée, Dual-Band, viseur)"

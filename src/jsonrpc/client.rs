@@ -13,7 +13,7 @@ use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use super::auth::{discover_interop_pem, InteropKey};
+use super::auth::load_interop_key;
 use super::rpc1::{self, RpcSession};
 
 /// Port de contrôle JSON-RPC du firmware SeeStar (téléobjectif).
@@ -38,9 +38,8 @@ pub enum JsonRpcError {
     #[error("JSON-RPC déconnecté")]
     Disconnected,
     #[error(
-        "Firmware ≥ 7.18 : authentification RSA requise. Placez seestar.pem \
-         (clé d’interop) dans %USERPROFILE%\\.seestarpy\\ ou indiquez le chemin \
-         dans Réglages. Voir README."
+        "Firmware ≥ 7.18 : authentification RSA impossible (clé embarquée ou \
+         chemin personnalisé illisible)."
     )]
     AuthRequired,
     #[error("Authentification JSON-RPC échouée : {0}")]
@@ -165,11 +164,7 @@ impl JsonRpcClient {
             })?;
 
         let configured = configured_pem.map(|p| p.display().to_string());
-        let pem_path = discover_interop_pem(configured.as_deref());
-        let Some(path) = pem_path else {
-            return Err(JsonRpcError::AuthRequired);
-        };
-        let key = InteropKey::from_file(&path)?;
+        let key = load_interop_key(configured.as_deref())?;
         let sign = key.sign_challenge(&challenge);
         let verify = self
             .call_raw(
@@ -406,7 +401,7 @@ fn extract_id(value: &Value) -> Option<u64> {
 fn hostname_fallback() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "dubSeeStar".into())
+        .unwrap_or_else(|_| "dubseestar".into())
 }
 
 fn spawn_reader(mut read: OwnedReadHalf, shared: Arc<Shared>) -> JoinHandle<()> {
