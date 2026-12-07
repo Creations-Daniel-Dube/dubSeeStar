@@ -1,7 +1,9 @@
 //! Textes de l’interface — français réel, pas d’étiquettes techniques brutes.
 
-pub const WINDOW_TITLE: &str = "dubseestar — SeeStar";
-pub const APP_HEADING: &str = "dubseestar";
+pub const WINDOW_TITLE: &str =
+    concat!("dubSeeStar   v", env!("CARGO_PKG_VERSION"));
+pub const APP_HEADING: &str = "dubSeeStar";
+pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 pub const APP_SUBTITLE: &str = "Pilotage Alpaca du SeeStar S30 Pro";
 
 pub const SECTION_CONNECTION: &str = "Connexion";

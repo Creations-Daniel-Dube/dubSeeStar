@@ -750,7 +750,10 @@ impl eframe::App for SeeStarApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading(RichText::new(i18n::APP_HEADING).color(LABEL));
+                    ui.heading(
+                        RichText::new(format!("{}   {}", i18n::APP_HEADING, i18n::APP_VERSION))
+                            .color(LABEL),
+                    );
                     ui.label(
                         RichText::new(i18n::APP_SUBTITLE)
                             .italics()
